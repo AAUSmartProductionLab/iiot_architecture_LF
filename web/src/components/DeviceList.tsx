@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { api } from "../api";
 import type { ConnectorStatus, Device, Measurement } from "../types";
+import { fromMappings, type MappingDraft, problems as mappingProblems, toMappings } from "../mapping";
+import { MappingEditor } from "./MappingEditor";
 import { Modal } from "./Modal";
 import { Badge, Button, ConnState } from "./ui";
 
@@ -31,6 +33,7 @@ export function DeviceList({
   const mIndex = new Map(measurements.map((m) => [`${m.device}|${m.datapoint}`, m]));
   const sIndex = new Map(statuses.map((s) => [`${s.gateway_id}|${s.device_key}`, s]));
   const [pending, setPending] = useState<Device | null>(null);
+  const [editing, setEditing] = useState<Device | null>(null);
 
   return (
     <div className="card">
@@ -63,7 +66,11 @@ export function DeviceList({
 
                 <div className="dc-points">
                   {d.datapoints.length === 0 && <span className="muted">no datapoints</span>}
-                  {d.datapoints.map((p) => {
+                  {/* With an interface mapping the stored values are the published ones. */}
+                  {(d.mappings?.length
+                    ? d.mappings.flatMap((m) => m.sinks.map((sk) => ({ name: sk.name, unit: sk.unit })))
+                    : d.datapoints
+                  ).map((p) => {
                     const m = sysId ? mIndex.get(`${sysId}|${p.name}`) : undefined;
                     return (
                       <div className="dc-point" key={p.name}>
@@ -79,6 +86,9 @@ export function DeviceList({
                 </div>
 
                 <div className="dc-foot">
+                  <Button variant="ghost" onClick={() => setEditing(d)}>
+                    Mapping{d.mappings?.length ? ` (${d.mappings.length})` : ""}
+                  </Button>
                   <Button variant="danger" onClick={() => setPending(d)}>
                     Delete
                   </Button>
@@ -87,6 +97,17 @@ export function DeviceList({
             );
           })}
         </div>
+      )}
+
+      {editing && (
+        <MappingDialog
+          device={editing}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            setEditing(null);
+            onChanged?.();
+          }}
+        />
       )}
 
       <DeleteDialog
@@ -145,6 +166,64 @@ function DeleteDialog({
           Remove <strong>{device.device_id ?? device.device_key}</strong> from{" "}
           <code>{device.gateway_id}</code>? This stops its adapter and deletes its
           Asset Administration Shell.
+        </p>
+      )}
+      {err && <div className="msg err">{err}</div>}
+    </Modal>
+  );
+}
+
+/** Edit the interface mapping of a provisioned device and re-provision it. */
+function MappingDialog({ device, onClose, onSaved }: { device: Device; onClose: () => void; onSaved: () => void }) {
+  const datapoints = device.datapoints.map((p) => ({ name: p.name, unit: p.unit ?? "", local_topic: p.local_topic ?? "" }));
+  const initial = fromMappings(device.mappings, datapoints);
+  const [draft, setDraft] = useState<MappingDraft>(initial.draft);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const deviceId = device.device_id ?? device.device_key;
+  const issues = mappingProblems(draft, datapoints);
+
+  async function save() {
+    setBusy(true);
+    setErr(null);
+    try {
+      // Mappings the dashboard can't edit (hand-written Lua, several sinks) are kept as they are.
+      const mappings = initial.foreign.length
+        ? [...toMappings(draft, datapoints, deviceId, true), ...initial.foreign]
+        : toMappings(draft, datapoints, deviceId);
+      await api.provision({
+        gateway_id: device.gateway_id,
+        device_id: deviceId,
+        protocol: device.protocol ?? "",
+        connection: device.connection ?? {},
+        interval: device.interval ?? undefined,
+        datapoints: device.datapoints as unknown as Record<string, unknown>[],
+        mappings,
+        manufacturer: device.manufacturer ?? undefined,
+        model: device.model ?? undefined,
+        serial_number: device.serial_number ?? undefined,
+      });
+      onSaved();
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const footer = (
+    <>
+      <Button variant="ghost" onClick={onClose} disabled={busy}>Cancel</Button>
+      <Button onClick={save} disabled={busy || issues.length > 0}>{busy ? "Saving…" : "Save and restart adapter"}</Button>
+    </>
+  );
+  return (
+    <Modal title={`Interface mapping: ${deviceId}`} open onClose={onClose} footer={footer} width={760}>
+      <MappingEditor draft={draft} onChange={setDraft} datapoints={datapoints} deviceId={deviceId} />
+      {initial.foreign.length > 0 && (
+        <p className="muted">
+          Also kept unchanged: {initial.foreign.map((m) => m.sinks.map((sk) => sk.name).join(", ")).join("; ")}
+          {" "}(written outside the dashboard).
         </p>
       )}
       {err && <div className="msg err">{err}</div>}

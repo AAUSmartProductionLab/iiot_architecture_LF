@@ -143,6 +143,12 @@ async def list_devices():
                     "connection": c.get("connection", {}),
                     "interval": c.get("interval"),
                     "datapoints": c.get("datapoints", []),
+                    # Interface mapping and identity, so the dashboard can edit the
+                    # mapping and re-provision without losing the rest.
+                    "mappings": c.get("mappings") or [],
+                    "manufacturer": c.get("manufacturer"),
+                    "model": c.get("model"),
+                    "serial_number": c.get("serial_number"),
                     "device_aas_id": ids.aas_id(ids.device_system_id(serial, device_key))
                     if serial and device_key
                     else None,

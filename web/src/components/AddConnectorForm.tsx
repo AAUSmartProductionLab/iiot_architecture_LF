@@ -3,9 +3,11 @@ import { api, type OpcuaNode } from "../api";
 import { OpcuaBrowser } from "./OpcuaBrowser";
 import { COMMON_DATATYPES, defaults, type Field, PROTOCOLS, schemaFor } from "../protocols";
 import { Modal } from "./Modal";
+import { MappingEditor } from "./MappingEditor";
 import { Button } from "./ui";
+import { defaultSink, type MappingDraft, problems as mappingProblems, toMappings } from "../mapping";
 
-const STEPS = ["Device", "Connection", "Datapoints", "Review"];
+const STEPS = ["Device", "Connection", "Datapoints", "Mapping", "Review"];
 
 /** Matches the adapter's default (config_model._BaseConnector.interval = 2.0 s). */
 const DEFAULT_INTERVAL_MS = 2000;
@@ -206,11 +208,28 @@ function ConnectorWizard({
 
   const problems = dps.map((d) => datapointProblem(d, schema.datapoint, dps));
 
+  // Interface mapping: one published value per datapoint by default (identity).
+  const [mapping, setMapping] = useState<MappingDraft>({ sinks: [], computed: [] });
+  const dpLike = dps.map((d) => ({ name: d.name.trim(), unit: d.unit.trim(), local_topic: d.local_topic.trim() }));
+  // Keep the mapping in step with the datapoints: new ones get a default value,
+  // removed ones lose theirs, edits to existing ones are kept.
+  const syncMapping = () =>
+    setMapping((m) => {
+      const names = new Set(dpLike.map((d) => d.name));
+      const kept = m.sinks.filter((s) => names.has(s.source));
+      const added = dpLike.filter((d) => !kept.some((s) => s.source === d.name)).map(defaultSink);
+      return { sinks: [...kept, ...added],
+        computed: m.computed.map((c) => ({ ...c, sources: c.sources.filter((n) => names.has(n)) })) };
+    });
+  const mappings = toMappings(mapping, dpLike, effectiveDeviceId);
+
   const canNext =
     step === 1
       ? !missingRequired(schema.connection, conn) && intervalOk
       : step === 2
       ? problems.every((p) => p === null)
+      : step === 3
+      ? mappingProblems(mapping, dpLike).length === 0
       : true;
   const isLast = step === STEPS.length - 1;
 
@@ -234,6 +253,7 @@ function ConnectorWizard({
           local_topic: d.local_topic.trim(),
           address: coerce(schema.datapoint, d.address),
         })),
+        mappings,
       })) as { connector?: { device_key?: string } };
       onDone();
       setPhase("checking");
@@ -277,7 +297,7 @@ function ConnectorWizard({
             {busy ? "Provisioning…" : "Provision"}
           </Button>
         ) : (
-          <Button onClick={() => setStep(step + 1)} disabled={!canNext}>
+          <Button onClick={() => { if (step === 2) syncMapping(); setStep(step + 1); }} disabled={!canNext}>
             Next
           </Button>
         )}
@@ -422,6 +442,10 @@ function ConnectorWizard({
       )}
 
       {step === 3 && (
+        <MappingEditor draft={mapping} onChange={setMapping} datapoints={dpLike} deviceId={effectiveDeviceId} />
+      )}
+
+      {step === 4 && (
         <div className="wizard-review">
           <dl className="kv">
             <dt>Protocol</dt><dd>{schema.label}</dd>
@@ -465,6 +489,23 @@ function ConnectorWizard({
               ))}
             </tbody>
           </table>
+          {mappings.length > 0 ? (
+            <table className="dp-review">
+              <thead><tr><th>Published</th><th>From</th><th>Unit</th><th>Topic</th></tr></thead>
+              <tbody>
+                {mappings.flatMap((m) => m.sinks.map((sk) => (
+                  <tr key={sk.local_topic}>
+                    <td>{sk.name}</td>
+                    <td>{m.transformation ? "computed: " : ""}{Object.values(m.sources).join(", ")}</td>
+                    <td>{sk.unit || "—"}</td>
+                    <td><code>{sk.local_topic}</code></td>
+                  </tr>
+                )))}
+              </tbody>
+            </table>
+          ) : (
+            <p className="muted">Every datapoint is published as read.</p>
+          )}
         </div>
       )}
 

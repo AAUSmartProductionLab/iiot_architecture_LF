@@ -1,4 +1,5 @@
 import type { AasBundle, ConnectorStatus, Device, Gateway, Measurement } from "./types";
+import type { Mapping } from "./mapping";
 
 // The orchestrator runs on the same machine that serves the dashboard, so by
 // default talk to the host the page was loaded from. (A fixed localhost only
@@ -27,6 +28,8 @@ export interface ProvisionPayload {
   /** Polling interval in seconds (adapter default 2.0). */
   interval?: number;
   datapoints: Record<string, unknown>[];
+  /** Interface mapping (docs/interface-mapping.md); empty = publish every datapoint as read. */
+  mappings?: Mapping[];
   manufacturer?: string;
   model?: string;
   serial_number?: string;

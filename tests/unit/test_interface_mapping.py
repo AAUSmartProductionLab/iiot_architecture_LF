@@ -420,3 +420,34 @@ def test_ingestor_applies_lineage_in_either_event_order(monkeypatch, order):
     assert set(fake.lineage) == {f"uns/aau/lab/devices/cell/{n}"
                                  for n in ("torque", "oil_temp_c", "oil_temp_raw", "motor_load")}
     assert fake.lineage["uns/aau/lab/devices/cell/torque"]["sources"] == ["InterfaceS7/torque_raw"]
+
+
+# --- dashboard: what the mapping editor sends is what the gateway runs -------------------
+
+def test_dashboard_mappings_validate_and_run_on_the_gateway(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    web = Path(__file__).resolve().parents[2] / "web"
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    run = subprocess.run([node, "--test", "--experimental-strip-types", "tests/mapping.test.ts"], cwd=web,
+                         env={**os.environ, "MAPPING_FIXTURE": str(tmp_path / "m.json")}, capture_output=True, text=True, timeout=60)
+    if "strip-types" in run.stderr and "bad option" in run.stderr:
+        pytest.skip("node too old for --experimental-strip-types")
+    assert run.returncode == 0, run.stdout + run.stderr
+    mappings = json.loads((tmp_path / "m.json").read_text(encoding="utf-8"))
+    cfg = json.loads(json.dumps(CELL))
+    cfg["datapoints"][2]["name"] = "load-left"
+    cfg["mappings"] = mappings
+    e = MappingEngine([m.model_dump() for m in parse_connector(cfg).mappings])
+    assert e.on_value("torque_raw", 1234, 1.0) == [("devices/cell/torque", {"value": 12.34, "ts": 1.0})]
+    assert dict(e.on_value("oil_temp", 212.0, 2.0)) == {"devices/cell/oil_temp_c": {"value": 100.0, "ts": 2.0},
+                                                         "devices/cell/oil_raw": 212.0}
+    e.on_value("load-left", 40.0, 3.0)
+    # load_right is still published as read, and the computed value joins it.
+    assert e.on_value("load_right", 45.0, 4.0) == [("devices/cell/load_right", {"value": 45.0, "ts": 4.0}),
+                                                   ("devices/cell/motor_load", {"value": 42, "ts": 4.0})]

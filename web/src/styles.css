@@ -289,3 +289,10 @@ code { color: var(--muted); }
   padding: 8px 8px 4px; font-size: 13px; font-weight: 600;
   display: flex; align-items: center;
 }
+
+/* Interface mapping editor */
+.mapping-grid { grid-template-columns: repeat(4, 1fr); }
+.chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; padding: 2px 8px;
+  border: 1px solid var(--border, #ccc); border-radius: 12px; }
+.dc-foot { display: flex; gap: 8px; }

@@ -1,3 +1,5 @@
+import type { Mapping } from "./mapping";
+
 export interface BridgeInfo {
   configured?: boolean;
   server_ip?: string | null;
@@ -42,6 +44,11 @@ export interface Device {
   /** Polling interval in seconds; null for connectors provisioned before it was configurable. */
   interval?: number | null;
   datapoints: Datapoint[];
+  /** Interface mapping the gateway runs; empty = every datapoint published as read. */
+  mappings?: Mapping[];
+  manufacturer?: string | null;
+  model?: string | null;
+  serial_number?: string | null;
   device_aas_id: string | null;
 }
 
