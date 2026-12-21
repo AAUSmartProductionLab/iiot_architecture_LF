@@ -8,7 +8,9 @@ Each level removes one more framework feature; L4 is plain Node-RED.
   L3  No automatic mapping  write the topic_map rows by hand
   L4  Node-RED baseline     build the whole flow by hand
 
+  python tests/ablation/study.py                # menu (run_study.bat opens it on Windows)
   python tests/ablation/study.py check          # environment health
+  python tests/ablation/study.py round martin   # one operator, L0 to L4 (--down: L4 to L0)
   python tests/ablation/study.py trial L2       # reset, show the task card, time the operator
   python tests/ablation/study.py pilot L2       # reset, then do the task via the API (machine baseline)
   python tests/ablation/study.py prepare L0     # reset only; L0 is normal operation
@@ -16,7 +18,8 @@ Each level removes one more framework feature; L4 is plain Node-RED.
   python tests/ablation/study.py cards          # filled-in task cards: materials/task_cards.md
 
 A trial ends automatically once all five signals are stored with the expected
-device, datapoint, unit and JSON type. Settings: tests/ablation/config.json.
+device, datapoint, unit and JSON type. During operator trials, actions.py records
+clicks, inputs and look-ups (Windows). Settings: tests/ablation/config.json.
 """
 from __future__ import annotations
 
@@ -47,6 +50,9 @@ sys.path[:0] = [str(ROOT / "tests" / "simulators"), str(ROOT / "tests" / "evalua
 from festo_module import POINTS, STUDY_NAMES, connector, node_id  # noqa: E402
 from orchestrator.aas.ids import device_system_id  # noqa: E402
 from verify_contract import valid_type  # noqa: E402
+
+sys.path.insert(0, str(HERE))
+import actions  # noqa: E402
 
 RESULTS = HERE / "results"
 STATE_FILE = RESULTS / "state.json"
@@ -144,6 +150,9 @@ def find_processes(pattern: str, name: str) -> list[int]:
 
 def kill_matching(pattern: str, name: str) -> list[int]:
     pids = [pid for pid in find_processes(pattern, name) if pid not in (os.getpid(), os.getppid())]
+    if pattern == NODERED_PATTERN and os.name != "nt":
+        # On Linux Node-RED renames its process to "node-red", so the red.js pattern misses it.
+        pids += [int(p) for p in sh(["pgrep", "-x", "node-red"], check=False).stdout.split() if p.isdigit()]
     for pid in pids:
         if os.name == "nt":
             sh(["taskkill", "/F", "/T", "/PID", str(pid)], check=False)
@@ -166,6 +175,35 @@ def start_detached(args, cwd, env, log_path: Path) -> None:
     with open(log_path, "ab") as logf:
         subprocess.Popen(args, cwd=cwd, env=env, stdout=logf, stderr=subprocess.STDOUT,
                          stdin=subprocess.DEVNULL, **kwargs)
+
+
+_COMMANDS: queue.Queue = queue.Queue()
+_READER: list = []
+
+
+def read_line(prompt: str = "") -> str:
+    """input() through one stdin reader, which also feeds the trial commands (m, n, s, q)."""
+    if not _READER:
+        def reader():
+            for line in sys.stdin:
+                _COMMANDS.put(line.rstrip("\r\n"))
+            _COMMANDS.put(None)  # end of input
+        _READER.append(threading.Thread(target=reader, daemon=True))
+        _READER[0].start()
+    if prompt:
+        print(prompt, end="", flush=True)
+    line = _COMMANDS.get()
+    if line is None:
+        _COMMANDS.put(None)
+        raise EOFError("no more input")
+    return line
+
+
+def drain_commands() -> None:
+    while not _COMMANDS.empty():
+        if _COMMANDS.get() is None:
+            _COMMANDS.put(None)
+            return
 
 
 def load_state() -> dict:
@@ -498,19 +536,23 @@ def run_trial(cfg, level: str, operator: str, pilot_fn=None) -> dict:
     device = None
     trial_id = f"{stamp()}_{level}_{operator}"
     tdir = RESULTS / "trials" / trial_id
-    commands: queue.Queue = queue.Queue()
+    commands = _COMMANDS
+    recorder = None
 
     if pilot_fn is None:
+        recorder = actions.Session(tdir / "actions.jsonl")
         show_task(cfg, level, state)
         print(f"\nTrial ID: {trial_id}")
-        answer = input("Start the screen recording, then press Enter to START the clock (q = cancel): ")
+        if recorder.error:
+            print(f"WARNING: {recorder.error}. Count from the screen recording instead.")
+        else:
+            print("Clicks, inputs and look-ups are being recorded (key types only, not the text you type).")
+        drain_commands()
+        answer = read_line("Optionally start a screen recording, then press Enter here to START the clock "
+                           "(q = cancel): ")
         if answer.strip().lower() == "q":
+            recorder.stop()
             raise SystemExit("cancelled")
-
-        def reader():
-            for line in sys.stdin:
-                commands.put(line.strip())
-        threading.Thread(target=reader, daemon=True).start()
 
     t0 = utcnow()
     orch_offset = file_size(state.get("orchestrator_log"))
@@ -553,6 +595,10 @@ def run_trial(cfg, level: str, operator: str, pilot_fn=None) -> dict:
                 break
             while not commands.empty():
                 cmd = commands.get()
+                if cmd is None:  # stdin closed: keep timing until valid data or the timeout
+                    commands.put(None)
+                    break
+                cmd = cmd.strip()
                 if cmd.lower() in ("q", "quit"):
                     status = "aborted"
                 elif cmd.lower() == "s":
@@ -584,22 +630,34 @@ def run_trial(cfg, level: str, operator: str, pilot_fn=None) -> dict:
         status = "aborted"
 
     t_end = success or utcnow()
+    if recorder:
+        recorder.stop()
     print("\a", end="")
     record = {
         "trial_id": trial_id, "level": level, "level_name": LEVELS[level]["name"],
         "features": {k: v for k, v in LEVELS[level].items() if k != "name"},
         "operator": operator, "status": status, "started_at": iso(t0), "ended_at": iso(t_end),
+        "started_epoch": t0.timestamp(), "ended_epoch": t_end.timestamp(),
         "duration_s": round((t_end - t0).total_seconds(), 1),
         "time_to_first_data_s": round((first_data - t0).total_seconds(), 1) if first_data else None,
         "time_to_valid_data_s": round((success - t0).total_seconds(), 1) if success else None,
         "device": device, "device_rule": rule, "events": events, "points": points,
         "rows_total": total, "rows_without_metadata": unmapped, "pilot_error": pilot_error or None,
+        "action_recorder": (recorder.error or "recorded") if recorder else None,
     }
     tdir.mkdir(parents=True, exist_ok=True)
 
     def save():
         (tdir / "trial.json").write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
     save()  # the timing is kept even if collecting the evidence fails or is interrupted
+    if recorder and not recorder.error:
+        try:
+            counted = actions.count_trial(tdir, getattr(cfg, "action_log", None))
+            if counted:
+                record["actions"] = {k: counted[k] for k in ("clicks", "inputs", "lookups", "detail")}
+        except Exception as exc:
+            record["actions_error"] = repr(exc)
+        save()
     print("Saving the evidence...", flush=True)
     try:
         collect_evidence(cfg, level, state, t0, tdir, record, orch_offset, nr_offset)
@@ -661,6 +719,10 @@ def print_summary(record: dict, tdir: Path) -> None:
               f"(first row after {record['time_to_first_data_s']} s), device {record['device']}")
     else:
         print(f"duration: {record['duration_s']} s")
+    if record.get("actions"):
+        a = record["actions"]
+        print(f"operator actions: {a['clicks']} clicks, {a['inputs']} inputs, {a['lookups']} look-ups "
+              f"(timeline: {tdir / 'timeline.md'})")
     if record.get("api"):
         print(f"dashboard actions: {record['api']}")
     if record.get("nodered"):
@@ -779,18 +841,34 @@ def check(cfg) -> bool:
     return all(results)
 
 
-def report() -> None:
-    trials = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((RESULTS / "trials").glob("*/trial.json"))]
+def report(cfg=None) -> None:
+    overrides = getattr(cfg, "action_log", None) if cfg else None
+    trials = []
+    for p in sorted((RESULTS / "trials").glob("*/trial.json")):
+        t = json.loads(p.read_text(encoding="utf-8"))
+        try:  # recount from the raw events, so changed counting rules apply to every trial
+            counted = actions.count_trial(p.parent, overrides)
+            if counted:
+                t["actions"] = {k: counted[k] for k in ("clicks", "inputs", "lookups", "detail")}
+        except Exception as exc:
+            print(f"could not recount {p.parent.name}: {exc!r}")
+        trials.append(t)
     if not trials:
         raise SystemExit("no trials yet")
     fields = ["trial_id", "level", "level_name", "operator", "status", "started_at", "time_to_first_data_s",
-              "time_to_valid_data_s", "duration_s", "milestones", "notes", "api_writes", "api_errors",
+              "time_to_valid_data_s", "duration_s", "clicks", "inputs", "lookups", "field_inputs",
+              "terminal_commands", "lookups_by_source", "milestones", "notes", "api_writes", "api_errors",
               "browse_calls", "provision_calls", "ingestor_restarted", "nodered_deploys", "nodered_nodes",
               "nodered_function_lines", "rows_without_metadata", "protocol_violation"]
     rows = []
     for t in trials:
         api, nr = t.get("api") or {}, t.get("nodered") or {}
+        act = t.get("actions") or {}
+        detail = act.get("detail") or {}
         rows.append({
+            "clicks": act.get("clicks"), "inputs": act.get("inputs"), "lookups": act.get("lookups"),
+            "field_inputs": detail.get("field_inputs"), "terminal_commands": detail.get("terminal_commands"),
+            "lookups_by_source": "; ".join(f"{k} {v}" for k, v in (detail.get("lookups_by_source") or {}).items()),
             **{k: t.get(k) for k in fields if k in t},
             "milestones": "; ".join(f"{e['elapsed_s']}s {e['text']}" for e in t["events"] if e["type"] == "milestone"),
             "notes": "; ".join(e["text"] for e in t["events"] if e["type"] == "note"),
@@ -818,6 +896,21 @@ def report() -> None:
             lines.append(f"| {level} {LEVELS[level]['name']} | {operator} | {len(ok)}/{len(group)} | "
                          f"{fmt(statistics.median(times) if times else None)} | {fmt(min(times) if times else None)} | "
                          f"{fmt(max(times) if times else None)} | {fmt(statistics.median(firsts) if firsts else None)} |")
+    lines += ["", "## Table I (medians of successful operator trials)", "",
+              "| Level | Feature removed | n | Time [s] | Clicks | Inputs | Look-ups |",
+              "| --- | --- | --- | --- | --- | --- | --- |"]
+    for level in LEVELS:
+        ok = [t for t in trials if t["level"] == level and t["status"] == "success" and t["operator"] != "pilot"]
+
+        def med(values):
+            values = [v for v in values if v is not None]
+            return f"{statistics.median(values):.0f}" if values else "-"
+        counts = [t.get("actions") or {} for t in ok]
+        lines.append(f"| {level} | {LEVELS[level]['name']} | {len(ok)} | "
+                     f"{med(t['time_to_valid_data_s'] for t in ok)} | {med(a.get('clicks') for a in counts)} | "
+                     f"{med(a.get('inputs') for a in counts)} | {med(a.get('lookups') for a in counts)} |")
+    lines += ["", "Clicks, inputs and look-ups are counted by actions.py from each trial's actions.jsonl; "
+              "timeline.md in a trial folder lists every window visit for checking."]
     flagged = [t["trial_id"] for t in trials if t.get("protocol_violation")]
     if flagged:
         lines += ["", "Protocol violations (Browse used where disabled): " + ", ".join(flagged)]
@@ -826,11 +919,75 @@ def report() -> None:
     print("\n".join(lines))
 
 
+def run_round(cfg, operator: str, down: bool = False) -> None:
+    """One operator through all levels, L0 to L4 (or L4 to L0), with a pause between levels."""
+    order = list(LEVELS)[::-1] if down else list(LEVELS)
+    print(f"Round for {operator}: {' -> '.join(order)}")
+    for i, level in enumerate(order):
+        if i:
+            answer = read_line(f"\nNext: {level} {LEVELS[level]['name']}. Enter = continue, "
+                               "s = skip this level, q = stop the round: ").strip().lower()
+            if answer == "q":
+                break
+            if answer == "s":
+                continue
+        prepare(cfg, level)
+        try:
+            run_trial(cfg, level, operator)
+        except SystemExit as exc:  # the operator cancelled before starting the clock
+            print(exc)
+    print()
+    report(cfg)
+
+
+def safe_name(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", text.strip()).strip("-") or "operator"
+
+
+def menu(cfg) -> None:
+    """The start screen behind run_study.bat."""
+    while True:
+        print("\n" + "=" * 60 + "\nAblation study\n" + "=" * 60)
+        print("  1  Check the lab (do this first)\n"
+              "  2  Test the action recorder (20 s)\n"
+              "  3  Run a full round, L0 to L4\n"
+              "  4  Run a full round, L4 to L0\n"
+              "  5  Run one level\n"
+              "  6  Report (results/summary.md)\n"
+              "  q  Quit")
+        choice = read_line("Choice: ").strip().lower()
+        try:
+            if choice == "1":
+                check(cfg)
+            elif choice == "2":
+                actions.selftest(20)
+            elif choice in ("3", "4"):
+                operator = safe_name(read_line("Operator name (e.g. martin): "))
+                run_round(cfg, operator, down=choice == "4")
+            elif choice == "5":
+                level = read_line("Level (L0-L4): ").strip().upper()
+                if level not in LEVELS:
+                    print("unknown level")
+                    continue
+                operator = safe_name(read_line("Operator name (e.g. martin): "))
+                prepare(cfg, level)
+                run_trial(cfg, level, operator)
+            elif choice == "6":
+                report(cfg)
+            elif choice in ("q", "quit", "exit"):
+                return
+        except EOFError:
+            return
+        except (Exception, SystemExit) as exc:
+            print(f"\nStopped: {exc}")
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub = parser.add_subparsers(dest="cmd")
+    sub.add_parser("menu", help="the start menu (also when no command is given)")
     sub.add_parser("check", help="check the environment")
     for name in ("prepare", "trial", "pilot"):
         p = sub.add_parser(name)
@@ -838,20 +995,29 @@ def main() -> None:
         p.add_argument("--force", action="store_true", help="reset even if another trial or pilot is running")
         if name in ("trial", "pilot"):
             p.add_argument("--no-prepare", action="store_true", help="skip the reset")
+        if name == "trial":
+            p.add_argument("--operator", default="operator", help="name stored with the trial")
+    p = sub.add_parser("round", help="one operator through all levels")
+    p.add_argument("operator")
+    p.add_argument("--down", action="store_true", help="L4 to L0 instead of L0 to L4")
     sub.add_parser("report", help="write results/trials.csv and results/summary.md")
     sub.add_parser("cards", help="write the filled-in task cards to materials/task_cards.md")
     args = parser.parse_args()
     cfg = load_config()
+    if args.cmd in (None, "menu"):
+        return menu(cfg)
     if args.cmd == "check":
         sys.exit(0 if check(cfg) else 1)
     if args.cmd == "cards":
         return print(f"written: {write_cards(cfg)}")
     if args.cmd == "report":
-        return report()
+        return report(cfg)
+    if args.cmd == "round":
+        return run_round(cfg, safe_name(args.operator), args.down)
     if args.cmd == "prepare" or not args.no_prepare:
         prepare(cfg, args.level, force=args.force)
     if args.cmd == "trial":
-        run_trial(cfg, args.level, "operator")
+        run_trial(cfg, args.level, safe_name(args.operator))
     elif args.cmd == "pilot":
         fn = pilot_framework if LEVELS[args.level]["framework"] else pilot_nodered
         run_trial(cfg, args.level, "pilot", pilot_fn=fn)
