@@ -42,6 +42,7 @@ def _write_config(descriptor: dict) -> str:
         "protocol": descriptor.get("protocol"),
         "connection": descriptor.get("connection", {}),
         "datapoints": descriptor.get("datapoints", []),
+        "mappings": descriptor.get("mappings") or [],
         # Connectors persisted before the interval was configurable have none.
         "interval": descriptor.get("interval") or 2.0,
         "mqtt": {

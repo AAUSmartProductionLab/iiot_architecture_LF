@@ -86,7 +86,7 @@ def json_type(datatype: str) -> str:
     d = (datatype or "").lower()
     if d in ("bool", "boolean"):
         return "boolean"
-    if d in ("real", "lreal", "float", "float32", "float64", "double"):
+    if d in ("real", "lreal", "float", "float32", "float64", "double", "number"):
         return "number"
     if d in ("bytes", "string"):
         return "string"

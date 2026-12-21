@@ -17,6 +17,7 @@ from .aas.asset_interfaces_builder import AssetInterfacesBuilder
 from .aas.digital_nameplate_builder import DigitalNameplateBuilder
 from .aas.element_factory import AASElementFactory
 from .aas.hierarchical_structures_builder import HierarchicalStructuresBuilder
+from .aas.interface_mapping import InterfaceMappingBuilder, published_points
 from .aas.semantic_ids import SemanticIdFactory
 from .aas.software_nameplate_builder import SoftwareNameplateBuilder
 from .aas.time_series_builder import TimeSeriesBuilder
@@ -47,6 +48,7 @@ class RegistrationService:
         self.hs = HierarchicalStructuresBuilder(sf, ef)
         self.shell = AASBuilder(sf, ef)
         self.timeseries = TimeSeriesBuilder(sf, ef)
+        self.mapping = InterfaceMappingBuilder(sf, ef)
 
     @staticmethod
     def _gateway_mqtt(manifest: dict) -> dict:
@@ -76,7 +78,10 @@ class RegistrationService:
         gsys = ids.gateway_system_id(gateway_serial)
         device_key = connector.get("device_key") or connector.get("device_id")
         dsys = ids.device_system_id(gateway_serial, device_key)
-        datapoints = self._enrich_datapoints(connector.get("datapoints", []), mqtt)
+        datapoints = connector.get("datapoints", [])
+        # What the gateway publishes: the datapoints as read, or the sinks of the
+        # interface mapping (renamed, scaled, converted) when the connector has one.
+        published = self._enrich_datapoints(published_points(connector), mqtt)
 
         # Optional real-world identity supplied via the Web UI / provision payload.
         serial_number = connector.get("serial_number") or device_key
@@ -93,10 +98,17 @@ class RegistrationService:
         aid = self.aid.build_device(
             dsys,
             datapoints=datapoints,
+            published=published,
             mqtt=mqtt,
             protocol=connector.get("protocol", ""),
             connection=connector.get("connection", {}),
             interval=connector.get("interval"),
+        )
+        mapping = self.mapping.build(
+            dsys,
+            connector=connector,
+            source_interface=self.aid.source_interface_id(connector.get("protocol", "")),
+            executor_aas_id=ids.aas_id(gsys),
         )
         hs = self.hs.build_device(
             dsys,
@@ -104,9 +116,9 @@ class RegistrationService:
             gateway_system_id=gsys,
             gateway_global_asset_id=ids.asset_id(gsys),
         )
-        submodels = [nameplate, aid, hs]
-        submodel_names = ["Nameplate", "AssetInterfacesDescription", "HierarchicalStructures"]
-        submodels.append(self.timeseries.build(dsys, datapoints=datapoints, api_base=config.public_api_base()))
+        submodels = [nameplate, aid, mapping, hs]
+        submodel_names = ["Nameplate", "AssetInterfacesDescription", mapping.id_short, "HierarchicalStructures"]
+        submodels.append(self.timeseries.build(dsys, datapoints=published, api_base=config.public_api_base()))
         submodel_names.append("TimeSeries")
 
         # Software Nameplate only if the device actually reports SW/firmware.

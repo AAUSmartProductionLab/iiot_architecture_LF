@@ -98,6 +98,41 @@ export function interfaces(submodels: SME[]): Interface[] {
   });
 }
 
+export interface MappingRow {
+  sources: string[];   // "InterfaceS7/torque_raw"
+  sink: string;        // idShort of the MQTT property
+  transform: string;   // "scale 0.01, °F→°C, round 2" or "Lua" or "as read"
+  payload: string;
+}
+// Protocol Interface Mapping Configuration: what the gateway does between the AID's
+// source interface and its MQTT interface (docs/interface-mapping.md).
+export function mappings(submodels: SME[]): MappingRow[] {
+  const sm = submodel(submodels, "ProtocolInterfaceMappingConfiguration");
+  const configs = byId(sm?.submodelElements, "MappingConfigurations")?.value || [];
+  const keys = (ref: SME): string[] => (ref?.value?.keys || []).map((k: SME) => String(k.value));
+  return configs.flatMap((c: SME) => {
+    const sources = (byId(c.value, "Sources")?.value || []).map((s: SME) => {
+      const k = keys(byId(s.value, "Source"));
+      return k.length > 1 ? `${k[1]}/${k[k.length - 1]}` : "?";
+    });
+    const lua = !!byId(c.value, "Transformation");
+    return (byId(c.value, "Sinks")?.value || []).map((s: SME) => {
+      const k = keys(byId(s.value, "Sink"));
+      const t = Object.fromEntries((byId(s.value, "ValueTransform")?.value || [])
+        .map((e: SME) => [e.idShort, propVal(e)]));
+      const parts: string[] = lua ? ["Lua"] : [];
+      if (t.Scale) parts.push(`× ${t.Scale}`);
+      if (t.Offset) parts.push(`+ ${t.Offset}`);
+      if (t.SourceUnit && t.SinkUnit) parts.push(`${t.SourceUnit} → ${t.SinkUnit}`);
+      if (t.Round) parts.push(`round ${t.Round}`);
+      if (t.Cast) parts.push(`as ${t.Cast}`);
+      if (t.Deadband) parts.push(`deadband ${t.Deadband}`);
+      return { sources, sink: k[k.length - 1] || "?", transform: parts.join(", ") || "as read",
+        payload: propVal(byId(s.value, "PayloadFormat")) || "value-ts" };
+    });
+  });
+}
+
 export interface Topology {
   archetype: string;
   nodes: { idShort: string; globalAssetId: string }[];

@@ -10,6 +10,10 @@ each datapoint's `address`. An unsupported protocol fails validation up front.
 
 Add a protocol = add a *Connection / *Address / *Connector trio and extend the
 ConnectorConfig union below.
+
+`mappings` is the compiled Protocol Interface Mapping Configuration (see
+docs/interface-mapping.md): which datapoints feed which published values, and how
+they are transformed on the way. Without it every datapoint is published as read.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ from typing import Annotated, Literal, Union
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from .connector_components.decoding import modbus_register_count, s7_read_size
+from .connector_components.mapping import CASTS, PAYLOADS, TransformError, compile_transform, lua_function
 
 
 # --- shared ------------------------------------------------------------------
@@ -116,11 +121,90 @@ class S7DataPoint(DataPoint):
         return self
 
 
+# --- interface mapping (compiled from the PIMC submodel) ----------------------
+class Transform(BaseModel):
+    """Declarative value transform of one sink, applied in this order:
+    scale/offset, unit conversion source_unit -> sink_unit, round, cast, deadband."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scale: float | None = None
+    offset: float | None = None
+    source_unit: str | None = None
+    sink_unit: str | None = None
+    round: int | None = Field(default=None, ge=0, le=12)
+    cast: Literal[CASTS] | None = None  # WoT type of the published value
+    deadband: float | None = Field(default=None, ge=0)  # absolute; report-by-exception
+
+    @model_validator(mode="after")
+    def _check(self):
+        try:
+            compile_transform(self.model_dump())
+        except TransformError as e:
+            raise ValueError(str(e)) from None
+        return self
+
+
+class MappingSink(BaseModel):
+    sink_id: str = Field(min_length=1)
+    name: str = Field(min_length=1)  # datapoint name on the MQTT interface
+    local_topic: str = Field(min_length=1)
+    unit: str = ""
+    payload: Literal[PAYLOADS] = "value-ts"
+    transform: Transform | None = None
+
+
+class Mapping(BaseModel):
+    """One AIMC-style MappingConfiguration executed by this adapter."""
+
+    id: str = Field(min_length=1)
+    sources: dict[str, str] = Field(min_length=1)  # SourceId -> datapoint name
+    transformation: str | None = None  # Lua source defining aimc_main(sources)
+    sinks: list[MappingSink] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _check(self):
+        ids = [s.sink_id for s in self.sinks]
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"mapping {self.id}: SinkIds must be unique")
+        if not self.transformation:
+            # AIMC 2.0: without a transformation each sink takes the source with the same id.
+            missing = [i for i in ids if i not in self.sources]
+            if missing:
+                raise ValueError(f"mapping {self.id}: sinks {missing} have no source with the same id "
+                                 "(add a Lua transformation or rename the SinkId)")
+        return self
+
+
 # --- connector variants (discriminated by `protocol`) ------------------------
 class _BaseConnector(BaseModel):
     device_key: str
     mqtt: MqttConfig = Field(default_factory=MqttConfig)
     interval: float = Field(default=2.0, ge=0.05)  # seconds between polls
+    # Empty = identity: every datapoint is published on its own local_topic.
+    mappings: list[Mapping] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_mappings(self):
+        if not self.mappings:
+            return self
+        names = {dp.name for dp in self.datapoints}
+        topics, sinks = set(), set()
+        for m in self.mappings:
+            unknown = sorted(set(m.sources.values()) - names)
+            if unknown:
+                raise ValueError(f"mapping {m.id}: unknown source datapoints {unknown}")
+            if m.transformation:
+                try:
+                    lua_function(m.transformation)
+                except TransformError as e:
+                    raise ValueError(f"mapping {m.id}: {e}") from None
+            for s in m.sinks:
+                if s.name in sinks or s.local_topic in topics:
+                    raise ValueError(f"mapping {m.id}: sink {s.name!r} / topic {s.local_topic!r} is used twice")
+                sinks.add(s.name)
+                topics.add(s.local_topic)
+        return self
 
 
 class ModbusConnector(_BaseConnector):

@@ -223,7 +223,7 @@ class AssetInterfacesBuilder:
                 for dp, terms, wot_type in zip(datapoints, enc.forms, enc.json_types)
             ]
             return self._interface(
-                f"Interface{_pascal(protocol)}",
+                self.source_interface_id(protocol),
                 f"Device source ({protocol})",
                 enc.base,
                 enc.content_type,
@@ -244,7 +244,7 @@ class AssetInterfacesBuilder:
                 items.append(("pollingTime", int(round(interval * 1000))))
             props.append(self._property_affordance(dp, self._forms(items)))
         return self._interface(
-            f"Interface{_pascal(protocol)}",
+            self.source_interface_id(protocol),
             f"Device source ({protocol})",
             base,
             "application/octet-stream",
@@ -314,6 +314,11 @@ class AssetInterfacesBuilder:
             supplemental_semantic_ids=[self._ref(bindings.TD_NS + "name")],
         )
 
+    @staticmethod
+    def source_interface_id(protocol: str) -> str:
+        """idShort of the device's source interface (referenced by the interface mapping)."""
+        return f"Interface{_pascal(protocol)}"
+
     def build_device(
         self,
         system_id: str,
@@ -323,10 +328,14 @@ class AssetInterfacesBuilder:
         protocol: str,
         connection: dict,
         interval: float | None = None,
+        published: list | None = None,
     ) -> model.Submodel:
+        """datapoints: what the gateway reads (source interface). published: what it
+        publishes (MQTT interface), the sinks of the interface mapping; defaults to the
+        datapoints when the gateway publishes them as read."""
         interfaces = [
             self._source_interface(protocol, connection, datapoints, interval),
-            self._mqtt_interface(datapoints, mqtt),
+            self._mqtt_interface(datapoints if published is None else published, mqtt),
         ]
         return model.Submodel(
             id_=ids.submodel_id(system_id, "AssetInterfacesDescription"),

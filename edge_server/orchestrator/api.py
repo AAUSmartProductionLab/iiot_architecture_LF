@@ -19,6 +19,7 @@ from . import config, measurements
 from .aas import ids
 from .aas.aid_import import connector_from_aid
 from .aas.bindings import BindingError
+from .aas.interface_mapping import mappings_from_pimc
 from .basyx_client import fetch_shell_with_submodels
 from .registration_service import registration_service
 from .registry import registry
@@ -249,6 +250,9 @@ class ProvisionReq(BaseModel):
     # Polling interval in seconds; None -> the gateway's default (2.0 s).
     interval: float | None = Field(default=None, ge=0.05)
     datapoints: list = []  # each: {name, datatype, unit, local_topic, address:{…}}
+    # Interface mapping (sources -> transform -> sinks), see docs/interface-mapping.md.
+    # Empty: every datapoint is published as read.
+    mappings: list = []
     # Optional real-world device identity (flows into the device Digital Nameplate).
     manufacturer: str | None = None
     model: str | None = None
@@ -296,6 +300,9 @@ class ProvisionFromAidReq(BaseModel):
     # AASX Package Explorer, or GET /submodels/{id} of another AAS server).
     aid: dict
     interface: str | None = None  # idShort of the Interface to use, if there are several
+    # Optional ProtocolInterfaceMappingConfiguration (or AIMC 2.0) submodel as AAS JSON
+    # whose sources reference this AID: what to read, how to transform it, what to publish.
+    mapping: dict | None = None
     dry_run: bool = False  # only decode: return the connector without provisioning
     manufacturer: str | None = None
     model: str | None = None
@@ -307,12 +314,17 @@ async def provision_from_aid(req: ProvisionFromAidReq):
     """Provision a device from its AID: no addresses are typed, the AID is the contract.
 
     The source interface (S7, Modbus TCP or OPC UA) becomes the adapter config; the
-    regenerated device AID then configures ingestion as for any other device.
+    regenerated device AID then configures ingestion as for any other device. With a
+    `mapping` (PIMC), only the mapped properties are read and the gateway publishes
+    the mapping's sinks, transformed as the mapping says.
     """
     try:
-        connector = connector_from_aid(req.aid, req.device_id, interface=req.interface)
+        if req.mapping:
+            connector = mappings_from_pimc(req.mapping, req.aid, req.device_id)
+        else:
+            connector = connector_from_aid(req.aid, req.device_id, interface=req.interface)
     except BindingError as e:
-        raise HTTPException(status_code=422, detail=f"AID not usable: {e}")
+        raise HTTPException(status_code=422, detail=f"AID or mapping not usable: {e}")
     if req.dry_run:
         return {"connector": connector}
     identity = req.model_dump(include={"manufacturer", "model", "serial_number"}, exclude_none=True)

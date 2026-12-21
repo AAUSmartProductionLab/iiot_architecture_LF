@@ -65,6 +65,9 @@ class Timescale:
                 );
                 """
             )
+            # Lineage from the device's interface mapping (PIMC): which source
+            # properties feed the topic and how the gateway transformed them.
+            cur.execute("ALTER TABLE topic_map ADD COLUMN IF NOT EXISTS lineage jsonb;")
 
     def _load_topic_map(self) -> None:
         with self.conn.cursor() as cur:
@@ -117,6 +120,16 @@ class Timescale:
             self._exec("DELETE FROM topic_map WHERE topic = %s", (topic,))
             self._topics.pop(topic, None)
         return len(stale)
+
+    def device_topics(self, device: str) -> dict[str, str]:
+        """datapoint -> topic for one device."""
+        return {m["datapoint"]: t for t, m in self._topics.items() if m["device"] == device}
+
+    def set_lineage(self, topic: str, lineage: dict | None) -> None:
+        self._exec(
+            "UPDATE topic_map SET lineage = %s WHERE topic = %s",
+            (json.dumps(lineage) if lineage is not None else None, topic),
+        )
 
     def lookup(self, topic: str) -> dict | None:
         return self._topics.get(topic)
