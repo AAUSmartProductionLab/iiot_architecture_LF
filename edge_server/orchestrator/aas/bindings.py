@@ -14,15 +14,17 @@ Bindings
 --------
 * Modbus TCP (``modv_``): IDTA 02017 section 2.24.2 / W3C WoT Modbus binding.
 * OPC UA (``uav_``): IDTA 02017 section 2.24.4 / OPC 10101 WoT binding.
-* Siemens S7 (``s7v_``): **not covered by AID 1.2**, and W3C has no S7 binding
-  either (the WoT Binding Templates note was retired in Nov 2025 and S7 is not in
-  the WoT Binding Registry). This project therefore defines an AAS-native binding,
-  the same way IDTA added SNMP and CAN to AID 1.2: a prefixed form vocabulary under
-  its own IRI namespace (S7_NS, shaped like IDTA's ``.../AssetInterfacesDescription/1/2/CAN/<term>``),
-  an ``s7://host:port/rack,slot/`` base and a supplementalSemanticId on the
-  Interface. Addresses use Siemens' absolute notation (``%DB1.DBD20``) plus the
-  type (``:REAL``). The namespace is in one constant so it can move to an IDTA IRI
-  if the binding is adopted into a future AID version.
+* Siemens S7 (``s7v_``): **not covered by AID 1.2**. The W3C WoT Working Group is
+  drafting an S7Comm protocol binding (Editor's Draft in w3c/wot-binding-templates,
+  bindings/protocols/s7comm, provisional namespace https://www.w3.org/2026/wot/s7comm),
+  but it is not yet in the WoT Binding Registry and has no AAS mapping. This project
+  brings S7 into the AID the way IDTA added SNMP and CAN to AID 1.2: a prefixed form
+  vocabulary, an ``s7://host:port/rack,slot/`` base and a supplementalSemanticId on the
+  Interface. Term names, base and address syntax (``%DB1.DBD20:REAL``) are aligned with
+  the W3C draft so an S7 AID maps one-to-one to a Thing Description; the terms' IRIs
+  are in an AAS namespace (S7_NS, shaped like IDTA's ``.../AssetInterfacesDescription/1/2/CAN/<term>``)
+  until IDTA or W3C publish a stable one. Both are in constants, and the draft's
+  interface IRI is accepted on import.
 
 Decoding is strict for S7: explicit terms win over the href
 address, a form whose href and terms describe different locations is rejected,
@@ -44,7 +46,8 @@ OPCUA_NS = "http://opcfoundation.org/UA/WoT-Binding/"
 # This project's S7 binding vocabulary for the AID (version 1.0). Change it here if
 # the binding is adopted by IDTA (cf. https://admin-shell.io/idta/AssetInterfacesDescription/1/2/CAN/).
 S7_NS = "https://smart-production.aau.dk/idta/AssetInterfacesDescription/S7/1/0/"
-# IRIs earlier AIDs of this project used for the S7 interface; still recognised on import.
+# Interface IRI of the W3C WoT S7Comm binding draft (provisional) and of earlier AIDs
+# of this project; recognised on import.
 S7_LEGACY_IRIS = ("https://www.w3.org/2026/wot/s7comm",)
 
 # Interface supplementalSemanticIds (IDTA 02017 Table 3; S7 is this project's).

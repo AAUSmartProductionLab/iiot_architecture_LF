@@ -23,14 +23,19 @@ in SMEs, is not covered. The extension below follows the pattern IDTA used to ad
 and CAN in AID 1.2 (Annex E): a prefixed form vocabulary, a URI scheme and a
 supplementalSemanticId on the interface.
 
-W3C offers no S7 binding to build on. The WoT Binding Templates note was retired in
-November 2025 in favour of the WoT Binding Registry, and S7 is not registered there;
-an S7comm page in the binding-templates repository is an unregistered work in
-progress. The S7 binding is therefore defined natively in the AAS: its vocabulary has
-its own IRI namespace, structured like IDTA's (`.../AssetInterfacesDescription/1/2/CAN/<term>`),
-so it can be moved into a future AID version by changing one constant. Because AID
-keeps the Thing Description structure, an S7 AID still maps one-to-one to a Thing
-Description (IDTA 02017 Annex D) for WoT tooling.
+The W3C WoT Working Group is drafting an S7Comm protocol binding
+([Editor's Draft](https://w3c.github.io/wot-binding-templates/bindings/protocols/s7comm/index.html),
+work in progress, provisional namespace `https://www.w3.org/2026/wot/s7comm`). It is not
+yet in the [WoT Binding Registry](https://www.w3.org/TR/wot-binding-registry/), which
+replaced the retired WoT Binding Templates note in November 2025, and it says nothing
+about the AAS. This binding brings S7 into the AID:
+
+- **Term names, base URI and address syntax are aligned with the W3C draft**, so an S7
+  AID maps one-to-one to a WoT Thing Description (IDTA 02017 Annex D) and back.
+- **The terms' semanticIds are in an AAS namespace**, structured like IDTA's
+  (`.../AssetInterfacesDescription/1/2/CAN/<term>`), until IDTA or W3C publish a stable
+  one. It is a single constant, and AIDs that use the draft's interface IRI are accepted
+  on import.
 
 ## S7 binding
 
@@ -57,8 +62,9 @@ described yet, in line with AID 1.2, which covers monitoring only.
 
 The namespace is this project's (version 1.0). It is a single constant (`S7_NS` in
 `edge_server/orchestrator/aas/bindings.py`) and changes in one place if IDTA adopts the
-binding under an `admin-shell.io` IRI. The earlier interface IRI
-`https://www.w3.org/2026/wot/s7comm` is still recognised when an AID is imported.
+binding under an `admin-shell.io` IRI, or to the W3C namespace once that is stable. The
+W3C draft's interface IRI `https://www.w3.org/2026/wot/s7comm` is recognised when an AID
+is imported.
 
 ### URI format (`EndpointMetadata.base`)
 
@@ -70,8 +76,8 @@ Port defaults to 102; rack and slot default to 0 and 1. Example: `s7://192.168.0
 
 ### Address format (`forms.href`)
 
-A relative href starting with `./` and the percent-encoded address, in Siemens' absolute
-address notation (as in TIA Portal and STEP 7) followed by the data type:
+A relative href starting with `./` and the percent-encoded address: Siemens' absolute
+address notation (as in TIA Portal and STEP 7) followed by the data type, as in the W3C draft:
 
 ```
 %DB{n}.DB{X|B|W|D}{byte}[.{bit}]:{TYPE}[({length})]     data block
