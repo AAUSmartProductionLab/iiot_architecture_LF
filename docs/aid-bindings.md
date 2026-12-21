@@ -21,10 +21,16 @@ AID 1.2 (October 2026) covers Modbus, HTTP, MQTT, OPC UA, BACnet, IO-Link, SNMP 
 CAN. S7comm, the protocol of most installed Siemens S7-300/400/1200/1500 controllers
 in SMEs, is not covered. The extension below follows the pattern IDTA used to add SNMP
 and CAN in AID 1.2 (Annex E): a prefixed form vocabulary, a URI scheme and a
-supplementalSemanticId on the interface. Term names, URI scheme and address syntax
-follow the W3C WoT S7comm binding draft
-([w3c/wot-binding-templates, bindings/protocols/s7comm](https://w3c.github.io/wot-binding-templates/bindings/protocols/s7comm/index.html)),
-so an S7 AID maps one-to-one to a WoT Thing Description (IDTA 02017 Annex D).
+supplementalSemanticId on the interface.
+
+W3C offers no S7 binding to build on. The WoT Binding Templates note was retired in
+November 2025 in favour of the WoT Binding Registry, and S7 is not registered there;
+an S7comm page in the binding-templates repository is an unregistered work in
+progress. The S7 binding is therefore defined natively in the AAS: its vocabulary has
+its own IRI namespace, structured like IDTA's (`.../AssetInterfacesDescription/1/2/CAN/<term>`),
+so it can be moved into a future AID version by changing one constant. Because AID
+keeps the Thing Description structure, an S7 AID still maps one-to-one to a Thing
+Description (IDTA 02017 Annex D) for WoT tooling.
 
 ## S7 binding
 
@@ -46,12 +52,13 @@ described yet, in line with AID 1.2, which covers monitoring only.
 | Element | Value |
 | --- | --- |
 | Interface `semanticId` | `https://admin-shell.io/idta/AssetInterfacesDescription/1/0/Interface` |
-| Interface `supplementalSemanticId` | `https://www.w3.org/2026/wot/s7comm` and `https://www.w3.org/2019/wot/td` |
-| Term namespace (semanticId of each `s7v_*` element) | `https://www.w3.org/2026/wot/s7comm#<term>` |
+| Interface `supplementalSemanticId` | `https://smart-production.aau.dk/idta/AssetInterfacesDescription/S7/1/0` and `https://www.w3.org/2019/wot/td` |
+| Term namespace (semanticId of each `s7v_*` element) | `https://smart-production.aau.dk/idta/AssetInterfacesDescription/S7/1/0/<term>` |
 
-The namespace is the W3C draft's provisional one. It is a single constant (`S7_NS` in
-`edge_server/orchestrator/aas/bindings.py`) and changes in one place if the binding is
-published under another IRI.
+The namespace is this project's (version 1.0). It is a single constant (`S7_NS` in
+`edge_server/orchestrator/aas/bindings.py`) and changes in one place if IDTA adopts the
+binding under an `admin-shell.io` IRI. The earlier interface IRI
+`https://www.w3.org/2026/wot/s7comm` is still recognised when an AID is imported.
 
 ### URI format (`EndpointMetadata.base`)
 
@@ -63,7 +70,8 @@ Port defaults to 102; rack and slot default to 0 and 1. Example: `s7://192.168.0
 
 ### Address format (`forms.href`)
 
-A relative href starting with `./` and the percent-encoded address:
+A relative href starting with `./` and the percent-encoded address, in Siemens' absolute
+address notation (as in TIA Portal and STEP 7) followed by the data type:
 
 ```
 %DB{n}.DB{X|B|W|D}{byte}[.{bit}]:{TYPE}[({length})]     data block
@@ -78,14 +86,14 @@ start byte of an 8-byte or variable-length value). Examples: `./%25DB1.DBD20:REA
 
 | idShort | semanticId | valueType | Card. | Description |
 | --- | --- | --- | --- | --- |
-| `s7v_type` | `…/s7comm#type` | string | 1 | S7 data type: `s7v:BOOL`, `BYTE`, `USINT`, `SINT`, `INT`, `UINT`, `WORD`, `DINT`, `UDINT`, `DWORD`, `REAL`, `LREAL` |
-| `s7v_area` | `…/s7comm#area` | string | 0..1 | Memory area: `DB`, `M`, `I`, `Q` |
-| `s7v_dbNumber` | `…/s7comm#dbNumber` | integer | 0..1 | Data block number; required when `s7v_area` is `DB` |
-| `s7v_byteOffset` | `…/s7comm#byteOffset` | integer | 0..1 | Byte offset in the area; required when `s7v_area` is present |
-| `s7v_bitOffset` | `…/s7comm#bitOffset` | integer 0..7 | 0..1 | Bit in the byte; required for BOOL |
-| `s7v_length` | `…/s7comm#length` | integer | 0..1 | Length of variable-size values (bytes) |
-| `s7v_service` | `…/s7comm#service` | string | 0..1 | `ReadVariable` (default for read and observe) |
-| `s7v_pollingTime` | `…/s7comm#pollingTime` | integer (ms) | 0..1 | Requested polling interval |
+| `s7v_type` | `…/S7/1/0/type` | string | 1 | S7 data type: `BOOL`, `BYTE`, `USINT`, `SINT`, `INT`, `UINT`, `WORD`, `DINT`, `UDINT`, `DWORD`, `REAL`, `LREAL` |
+| `s7v_area` | `…/S7/1/0/area` | string | 0..1 | Memory area: `DB`, `M`, `I`, `Q` |
+| `s7v_dbNumber` | `…/S7/1/0/dbNumber` | integer | 0..1 | Data block number; required when `s7v_area` is `DB` |
+| `s7v_byteOffset` | `…/S7/1/0/byteOffset` | integer | 0..1 | Byte offset in the area; required when `s7v_area` is present |
+| `s7v_bitOffset` | `…/S7/1/0/bitOffset` | integer 0..7 | 0..1 | Bit in the byte; required for BOOL |
+| `s7v_length` | `…/S7/1/0/length` | integer | 0..1 | Length of variable-size values (bytes) |
+| `s7v_service` | `…/S7/1/0/service` | string | 0..1 | `ReadVariable` (default for read and observe) |
+| `s7v_pollingTime` | `…/S7/1/0/pollingTime` | integer (ms) | 0..1 | Requested polling interval |
 
 ### Endpoint terms (`EndpointMetadata`)
 
@@ -123,7 +131,7 @@ InterfaceS7                       supplementalSemanticId: …/wot/s7comm, …/wo
         href = ./%25DB1.DBD0:REAL
         contentType = application/octet-stream
         s7v_service = ReadVariable
-        s7v_type = s7v:REAL
+        s7v_type = REAL
         s7v_area = DB
         s7v_dbNumber = 1
         s7v_byteOffset = 0
@@ -136,7 +144,7 @@ InterfaceS7                       supplementalSemanticId: …/wot/s7comm, …/wo
 
 ```json
 {
-  "@context": ["https://www.w3.org/2022/wot/td/v1.1", {"s7v": "https://www.w3.org/2026/wot/s7comm#"}],
+  "@context": ["https://www.w3.org/2022/wot/td/v1.1", {"s7v": "https://smart-production.aau.dk/idta/AssetInterfacesDescription/S7/1/0/"}],
   "id": "urn:example:screwing_cell#InterfaceS7",
   "securityDefinitions": {"nosec_sc": {"scheme": "nosec"}},
   "security": ["nosec_sc"],
@@ -147,7 +155,7 @@ InterfaceS7                       supplementalSemanticId: …/wot/s7comm, …/wo
       "type": "number", "unit": "Nm", "readOnly": true, "observable": true,
       "forms": [{
         "href": "./%25DB1.DBD0:REAL", "contentType": "application/octet-stream",
-        "s7v:service": "ReadVariable", "s7v:type": "s7v:REAL",
+        "s7v:service": "ReadVariable", "s7v:type": "REAL",
         "s7v:area": "DB", "s7v:dbNumber": 1, "s7v:byteOffset": 0, "s7v:pollingTime": 1000,
         "op": ["readproperty", "observeproperty"]
       }]

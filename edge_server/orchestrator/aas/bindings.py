@@ -14,15 +14,17 @@ Bindings
 --------
 * Modbus TCP (``modv_``): IDTA 02017 section 2.24.2 / W3C WoT Modbus binding.
 * OPC UA (``uav_``): IDTA 02017 section 2.24.4 / OPC 10101 WoT binding.
-* Siemens S7 (``s7v_``): **not covered by AID 1.2**. This project extends the AID
-  the same way IDTA added SNMP and CAN (IDTA 02017 Annex E): a prefixed form
-  vocabulary plus a supplementalSemanticId on the Interface. Term names, the
-  ``s7://`` URI scheme and the ``%DB1.DBD20:REAL`` address syntax follow the W3C
-  WoT S7comm binding draft (w3c/wot-binding-templates, bindings/protocols/s7comm),
-  so an S7 AID can be mapped 1:1 to a WoT Thing Description (IDTA 02017 Annex D).
-  The draft namespace is provisional; it is kept in one constant (S7_NS).
+* Siemens S7 (``s7v_``): **not covered by AID 1.2**, and W3C has no S7 binding
+  either (the WoT Binding Templates note was retired in Nov 2025 and S7 is not in
+  the WoT Binding Registry). This project therefore defines an AAS-native binding,
+  the same way IDTA added SNMP and CAN to AID 1.2: a prefixed form vocabulary under
+  its own IRI namespace (S7_NS, shaped like IDTA's ``.../AssetInterfacesDescription/1/2/CAN/<term>``),
+  an ``s7://host:port/rack,slot/`` base and a supplementalSemanticId on the
+  Interface. Addresses use Siemens' absolute notation (``%DB1.DBD20``) plus the
+  type (``:REAL``). The namespace is in one constant so it can move to an IDTA IRI
+  if the binding is adopted into a future AID version.
 
-Decoding is strict where the S7 draft is: explicit terms win over the href
+Decoding is strict for S7: explicit terms win over the href
 address, a form whose href and terms describe different locations is rejected,
 and a DB address without a DB number is rejected.
 """
@@ -39,15 +41,17 @@ TD_NS = "https://www.w3.org/2019/wot/td#"
 HCTL_NS = "https://www.w3.org/2019/wot/hypermedia#"
 MODBUS_NS = "https://www.w3.org/2019/wot/modbus#"
 OPCUA_NS = "http://opcfoundation.org/UA/WoT-Binding/"
-# Provisional namespace of the W3C WoT S7comm binding draft. If the binding is
-# published under another IRI (or adopted by IDTA, cf. .../1/2/CAN), change it here.
-S7_NS = "https://www.w3.org/2026/wot/s7comm#"
+# This project's S7 binding vocabulary for the AID (version 1.0). Change it here if
+# the binding is adopted by IDTA (cf. https://admin-shell.io/idta/AssetInterfacesDescription/1/2/CAN/).
+S7_NS = "https://smart-production.aau.dk/idta/AssetInterfacesDescription/S7/1/0/"
+# IRIs earlier AIDs of this project used for the S7 interface; still recognised on import.
+S7_LEGACY_IRIS = ("https://www.w3.org/2026/wot/s7comm",)
 
 # Interface supplementalSemanticIds (IDTA 02017 Table 3; S7 is this project's).
 PROTOCOL_IRIS = {
     "modbus-tcp": "http://www.w3.org/2011/modbus",
     "opcua": "http://opcfoundation.org/UA/WoT-Binding/",
-    "s7": S7_NS.rstrip("#"),
+    "s7": S7_NS.rstrip("/"),
     "mqtt": "http://www.w3.org/2011/mqtt",
     "http": "http://www.w3.org/2011/http",
 }
@@ -91,11 +95,11 @@ def json_type(datatype: str) -> str:
 
 # --- Siemens S7 -----------------------------------------------------------------
 
-# Project area code <-> S7comm draft memory area (I = inputs/PE, Q = outputs/PA).
+# Project area code <-> S7 memory area in Siemens notation (I = inputs/PE, Q = outputs/PA).
 _S7_AREA = {"DB": "DB", "MK": "M", "PE": "I", "PA": "Q"}
 _S7_AREA_BACK = {v: k for k, v in _S7_AREA.items()} | {"E": "PE", "A": "PA"}
 
-# Canonical project datatype <-> s7v:type value.
+# Canonical project datatype <-> s7v_type value.
 _S7_TYPE = {
     "bool": "BOOL", "usint": "USINT", "sint": "SINT", "int": "INT", "uint": "UINT",
     "dint": "DINT", "udint": "UDINT", "real": "REAL", "lreal": "LREAL",
@@ -136,7 +140,7 @@ def _s7_short_code(s7type: str) -> str:
 
 def s7_address(area: str, db_number: int, byte_offset: int, bit: int, s7type: str,
                length: int | None = None) -> str:
-    """S7comm draft address string, e.g. ``%DB1.DBD20:REAL`` (not yet percent-encoded)."""
+    """S7 absolute address (Siemens notation plus type), e.g. ``%DB1.DBD20:REAL`` (not yet percent-encoded)."""
     code = _s7_short_code(s7type)
     s7area = _S7_AREA[area]
     loc = f"DB{db_number}.DB{code}{byte_offset}" if s7area == "DB" else f"{s7area}{code}{byte_offset}"
@@ -192,7 +196,7 @@ def encode_s7(connection: dict, datapoints: list[dict], interval: float | None) 
         terms = [Term("href", href, HCTL_NS + "hasTarget"),
                  Term("contentType", "application/octet-stream", HCTL_NS + "forContentType"),
                  _s7_term("service", "ReadVariable"),
-                 _s7_term("type", f"s7v:{s7type}"),
+                 _s7_term("type", s7type),
                  _s7_term("area", _S7_AREA[area])]
         if area == "DB":
             terms.append(_s7_term("dbNumber", db))
@@ -213,7 +217,7 @@ def decode_s7(base: str, endpoint: dict, forms: dict) -> tuple[dict, dict, str]:
     u = urlsplit(base)
     if u.scheme != "s7" or not u.hostname:
         raise BindingError(f"S7 base must be s7://host[:port][/rack,slot]/, got {base!r}")
-    rack, slot = 0, 1  # draft defaults when omitted
+    rack, slot = 0, 1  # defaults when omitted (S7-300/400 CPU in slot 2 needs slot=2)
     path = u.path.strip("/")
     if path:
         try:
@@ -363,6 +367,7 @@ DECODERS = {"s7": decode_s7, "modbus-tcp": decode_modbus, "opcua": decode_opcua}
 def protocol_of(supplemental_iris: list[str], base: str = "") -> str | None:
     """Project protocol id for an AID Interface, from its supplementalSemanticIds (or base scheme)."""
     by_iri = {v.rstrip("/#"): k for k, v in PROTOCOL_IRIS.items()}
+    by_iri.update({iri: "s7" for iri in S7_LEGACY_IRIS})
     for iri in supplemental_iris:
         p = by_iri.get(iri.rstrip("/#"))
         if p:

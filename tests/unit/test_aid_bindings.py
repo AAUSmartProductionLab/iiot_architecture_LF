@@ -66,7 +66,8 @@ S7_CELL = {
 def test_s7_interface_uses_s7v_vocabulary_with_semantic_ids():
     s7 = iface(aid_json(S7_CELL), "InterfaceS7")
     supplemental = [k["value"] for r in s7["supplementalSemanticIds"] for k in r["keys"]]
-    assert supplemental == ["https://www.w3.org/2026/wot/s7comm", "https://www.w3.org/2019/wot/td"]
+    assert supplemental == ["https://smart-production.aau.dk/idta/AssetInterfacesDescription/S7/1/0",
+                            "https://www.w3.org/2019/wot/td"]
     terms = [e for e in walk(s7) if e.get("idShort", "").startswith("s7v_")]
     assert terms and all(sem(e) == bindings.S7_NS + e["idShort"][4:] for e in terms)
     endpoint = {e["idShort"]: e.get("value") for e in iface_child(s7, "EndpointMetadata")["value"]}
@@ -95,7 +96,7 @@ def test_s7_href_uses_draft_address_syntax():
     assert forms["lamp"]["href"] == "./%25QB4:USINT"
     assert forms["energy"]["href"] == "./%25DB1.DBB16:LREAL"
     assert forms["batch"]["href"] == "./%25DB1.DBB24:BYTE(8)"
-    assert forms["torque"]["s7v_type"] == "s7v:REAL"
+    assert forms["torque"]["s7v_type"] == "REAL"
     assert forms["torque"]["s7v_pollingTime"] == "500"
     assert "s7v_dbNumber" not in forms["speed_sp"] and "s7v_bitOffset" not in forms["torque"]
     # The AID `type` is the WoT/JSON-schema type, the S7 type is in s7v_type.
@@ -146,7 +147,7 @@ def handwritten_s7_aid(forms, base="s7://192.168.0.10/0,1/", endpoint_extra=()):
     return {"idShort": "AssetInterfacesDescription", "modelType": "Submodel", "submodelElements": [{
         "idShort": "InterfaceS7", "modelType": "SubmodelElementCollection",
         "supplementalSemanticIds": [{"type": "ExternalReference", "keys": [
-            {"type": "GlobalReference", "value": "https://www.w3.org/2026/wot/s7comm"}]}],
+            {"type": "GlobalReference", "value": "https://smart-production.aau.dk/idta/AssetInterfacesDescription/S7/1/0"}]}],
         "value": [
             {"idShort": "EndpointMetadata", "modelType": "SubmodelElementCollection",
              "value": [prop("base", base), *[prop(k, v) for k, v in endpoint_extra]]},
@@ -159,7 +160,7 @@ def test_import_href_only_and_explicit_only_forms():
     aid = handwritten_s7_aid({
         "FillLevel": {"href": "./%25DB1.DBD20:REAL", "s7v_pollingTime": "1000"},
         "TankTemperature": {"href": "TankTemperature", "s7v_area": "DB", "s7v_dbNumber": "12",
-                            "s7v_byteOffset": "4", "s7v_type": "s7v:INT"},
+                            "s7v_byteOffset": "4", "s7v_type": "INT"},
     }, endpoint_extra=[("s7v_controller", "S7_1500")])
     cfg = connector_from_aid(aid, "tank")
     assert cfg["connection"] == {"host": "192.168.0.10", "rack": 0, "slot": 1, "controller": "S7_1500"}
@@ -323,3 +324,9 @@ def test_s7_aid_maps_to_a_wot_thing_description():
         schema = json.load(open(schema_path, encoding="utf-8"))
         for t in tds.values():
             jsonschema.validate(t, schema)
+
+
+def test_import_accepts_the_earlier_s7_interface_iri():
+    aid = handwritten_s7_aid({"p": {"href": "./%25MW0:INT"}})
+    aid["submodelElements"][0]["supplementalSemanticIds"][0]["keys"][0]["value"] = "https://www.w3.org/2026/wot/s7comm"
+    assert connector_from_aid(aid, "d")["protocol"] == "s7"
