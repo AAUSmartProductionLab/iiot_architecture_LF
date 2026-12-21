@@ -24,6 +24,11 @@ submodel elements) through an optional Lua *transformation* to *sinks*, which ar
 submodel elements of an AAS. Writing to an asset interface is listed there as an
 upcoming use case, because AID 1.1 describes reading only.
 
+Source interfaces use the AID bindings in [aid-bindings.md](aid-bindings.md): IDTA's
+for Modbus TCP and OPC UA, and for S7 this project's AAS-native binding, whose terms,
+base URI and address syntax are aligned with the W3C WoT S7Comm Editor's Draft. The
+mapping only references the AID's properties, so it does not depend on the binding.
+
 The PIMC is an AIMC 2.0 profile for the gateway case, where the sink is itself an
 AID interface (here MQTT): the gateway is the AIMC "Data Mapping Processor" and
 publishes the result instead of writing it into a submodel.
@@ -112,6 +117,7 @@ skips that evaluation; the adapter keeps running.
 | Gateway agent | connector `mappings` | validates them (units, Lua, references, topics) before starting an adapter |
 | Adapter (`connector_components/mapping.py`) | connector `mappings` | runs sources -> Lua -> ValueTransform -> payload |
 | Ingestor (`mapping_parser.py`) | PIMC events from BaSyx | stores lineage per topic in `topic_map.lineage`: source properties, transform, Lua yes/no, payload |
+| Dashboard (Add connector, step "Mapping"; device card, "Mapping") | connector `mappings` | creates and edits mappings: per datapoint a published name, unit (converted from the datapoint's), scale, offset, round, type, deadband and payload; computed values from several datapoints as a Lua expression. Saving re-provisions the device |
 | Dashboard (AAS Explorer) | PIMC | shows the "Interface mapping" table |
 
 A sink's name is the `key` of the MQTT property it references when that property is
@@ -133,7 +139,12 @@ regenerates the device AID, so its MQTT interface matches what the gateway publi
 }
 ```
 
-`POST /api/provision` accepts this as is. Without `mappings`, each datapoint is
+`POST /api/provision` accepts this as is, and the dashboard sends it. A computed
+value from the dashboard becomes
+`function aimc_main(s) return { ["<name>"] = (<expression>) } end`, with each
+datapoint as `s.<name>` (non-identifier characters replaced by `_`). Mappings the
+dashboard did not write, such as multi-sink Lua, are listed and kept unchanged when
+a device's mapping is edited there. Without `mappings`, each datapoint is
 published as read on its own topic (identity), and the PIMC records that.
 
 ## Example: one MappingConfiguration in the AAS
