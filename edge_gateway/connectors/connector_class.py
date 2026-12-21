@@ -18,6 +18,7 @@ import time
 
 from .config_model import ConnectorConfig
 from .connector_components.models import ModbusTCPClientConfig, OPCUAClientConfig, S7ClientConfig
+from .connector_components.mapping import MappingEngine
 from .connector_components.mqtt_pub_class import MqttPublisher
 from .connector_components.s7_client_class import S7Client
 
@@ -79,6 +80,8 @@ class Connector:
         )
         # Report-by-exception: only publish when a value actually changes.
         self._last_values: dict[str, float | int | str | None] = {}
+        # Interface mapping (PIMC): sources -> transform -> sinks. None = identity.
+        self.mapping = MappingEngine([m.model_dump() for m in config.mappings]) if config.mappings else None
 
     def _make_client(self):
         c = self.config
@@ -101,27 +104,37 @@ class Connector:
         raise ValueError(f"unsupported protocol: {c.protocol}")
 
     def _publish(self, dp: dict, value):
+        now = time.time()
+        if self.mapping is not None:
+            for topic, payload in self.mapping.on_value(dp.get("name"), value, now):
+                if not self._send(topic, payload):
+                    self.mapping.forget(topic)
+            return
         topic = dp.get("local_topic") or f"devices/{dp.get('name')}"
         # Report-by-exception: skip when value hasn't changed.
         if topic in self._last_values and self._last_values[topic] == value:
             return
         self._last_values[topic] = value
+        if not self._send(topic, {"value": value, "ts": now}):
+            # Forget the value so it is re-sent once the broker is back.
+            self._last_values.pop(topic, None)
+
+    def _send(self, topic: str, payload) -> bool:
         # default=str: protocol libraries can return non-JSON types (OPC UA
         # datetimes, LocalizedText, ...); stringify them rather than fail.
-        payload = json.dumps({"value": value, "ts": time.time()}, default=str)
+        body = json.dumps(payload, default=str)
         # Publish JSON {value, ts} straight to the datapoint topic — the shape the
         # server ingestor expects (it json.loads the payload and reads `value`/`ts`,
         # resolving the device via the AID topic map). We go through the publisher's
         # underlying paho client because MqttPublisher.publish() fans a *dict* out to
         # per-key subtopics, which doesn't match that UNS/AID contract.
         if not self.publisher.connected:
-            # paho reconnects in the background; drop (and say so) meanwhile, and
-            # forget the value so it is re-sent once the broker is back.
+            # paho reconnects in the background; drop (and say so) meanwhile.
             log.warning("MQTT not connected; dropped %s", topic)
-            self._last_values.pop(topic, None)
-            return
-        info = self.publisher.client.publish(topic, payload, qos=self.publisher.qos)
+            return False
+        info = self.publisher.client.publish(topic, body, qos=self.publisher.qos)
         info.wait_for_publish()
+        return True
 
     async def run(self):
         """Connect the protocol client + MQTT publisher, then stream values.

@@ -153,6 +153,7 @@ function Rendered({
   const sw = aas.software(bundle.submodels);
   const ifaces = aas.interfaces(bundle.submodels);
   const history = aas.historyLinks(bundle.submodels);
+  const mapping = aas.mappings(bundle.submodels);
   const sysId =
     sel.kind === "device" && sel.device.gateway_serial
       ? `${sel.device.gateway_serial}_${sel.device.device_key}`
@@ -193,6 +194,17 @@ function Rendered({
           </tr>)}</tbody>
         </table>
         <p className="hint">Historical rows retain their recorded units. Missing samples are not filled in.</p>
+      </section>}
+      {mapping.length > 0 && <section>
+        <h3>Interface mapping</h3>
+        <p className="muted">What the gateway does between the source interface and MQTT.</p>
+        <table>
+          <thead><tr><th>Source</th><th>Transform</th><th>Published as</th><th>Payload</th></tr></thead>
+          <tbody>{mapping.map(m => <tr key={m.sink}>
+            <td className="muted">{m.sources.join(", ")}</td><td>{m.transform}</td>
+            <td><code>{m.sink}</code></td><td className="muted">{m.payload === "value-ts" ? "{value, ts}" : "value"}</td>
+          </tr>)}</tbody>
+        </table>
       </section>}
       {ifaces.map((iface) => (
         <section key={iface.idShort}>

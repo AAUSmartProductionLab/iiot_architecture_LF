@@ -19,6 +19,7 @@ import paho.mqtt.client as mqtt
 
 from . import config
 from .aid_parser import _device_from_id, parse_aid
+from .mapping_parser import ID_SHORT as PIMC, id_short, parse_pimc
 from .timescale import Timescale
 
 logging.basicConfig(level=logging.INFO)
@@ -26,10 +27,44 @@ log = logging.getLogger("ingestor")
 
 ts = Timescale(config.TS_DSN)
 _signatures: dict[str, str] = {}  # device -> schema signature (diff-gate)
+_lineage: dict[str, list[dict]] = {}  # device -> sinks of its interface mapping (PIMC)
+
+
+def apply_lineage(device: str) -> int:
+    """Record, per topic, the source properties and transform from the device's PIMC.
+
+    The PIMC and the AID arrive as separate events in either order, so this runs
+    after each of them; a sink whose topic is not known yet is applied later.
+    """
+    sinks = _lineage.get(device)
+    if not sinks:
+        return 0
+    topics = {id_short(dp): topic for dp, topic in ts.device_topics(device).items()}
+    n = 0
+    for sink in sinks:
+        topic = topics.get(sink["sink"])
+        if topic:
+            ts.set_lineage(topic, {k: sink[k] for k in ("sources", "transform", "lua", "payload")})
+            n += 1
+    return n
+
+
+def apply_pimc(submodel: dict) -> None:
+    sinks = parse_pimc(submodel)
+    if not sinks:
+        return
+    device = sinks[0]["device"]
+    if _lineage.get(device) == sinks:
+        return
+    _lineage[device] = sinks
+    log.info("interface mapping: device=%s sinks=%d (lineage on %d topics)", device, len(sinks), apply_lineage(device))
 
 
 def apply_aid(submodel: dict) -> None:
     if not config.AUTO_MAPPING_ENABLED:
+        return
+    if (submodel or {}).get("idShort") == PIMC:
+        apply_pimc(submodel)
         return
     points = parse_aid(submodel)
     if not points:
@@ -45,9 +80,13 @@ def apply_aid(submodel: dict) -> None:
     removed = ts.remove_device_topics(device, keep={p["uns_topic"] for p in points})
     _signatures[device] = sig  # Only mark applied after all database writes succeed.
     log.info("configured ingestion: device=%s datapoints=%d (removed %d)", device, len(points), removed)
+    apply_lineage(device)
 
 
 def remove_aid(submodel: dict) -> None:
+    if (submodel or {}).get("idShort") == PIMC:
+        _lineage.pop(_device_from_id(submodel.get("id", "")), None)
+        return
     if not submodel or submodel.get("idShort") != "AssetInterfacesDescription":
         return
     device = _device_from_id(submodel.get("id", ""))

@@ -99,6 +99,8 @@ class ConnectorReq(BaseModel):
     # Polling interval in seconds: every datapoint is read once per interval.
     interval: float = Field(default=2.0, ge=0.05)
     datapoints: list = []  # each: {name, datatype, unit, local_topic, address:{…}}
+    # Compiled interface mapping (PIMC): sources -> transform -> sinks; empty = identity.
+    mappings: list = []
     # Optional real-world device identity (flows into the device Digital Nameplate).
     manufacturer: str | None = None
     model: str | None = None
@@ -121,7 +123,8 @@ async def add_connector(req: ConnectorReq):
     # Only <LOCAL_BASE_TOPIC>/... is bridged to the server (see bridge_config),
     # so a datapoint published elsewhere would never be ingested.
     base = config.LOCAL_BASE_TOPIC.strip("/") + "/"
-    for dp in req.datapoints:
+    sinks = [s for m in req.mappings if isinstance(m, dict) for s in m.get("sinks") or []]
+    for dp in [*req.datapoints, *sinks]:
         topic = (dp.get("local_topic") or "").strip() if isinstance(dp, dict) else ""
         if topic and not topic.startswith(base):
             raise HTTPException(
@@ -136,6 +139,7 @@ async def add_connector(req: ConnectorReq):
         "connection": req.connection,
         "interval": req.interval,
         "datapoints": req.datapoints,
+        "mappings": req.mappings,
         "manufacturer": req.manufacturer,
         "model": req.model,
         "serial_number": req.serial_number,
