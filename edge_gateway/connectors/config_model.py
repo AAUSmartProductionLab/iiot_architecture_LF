@@ -92,6 +92,7 @@ class OpcUaDataPoint(DataPoint):
 # --- Siemens S7 (snap7) ------------------------------------------------------
 class S7Connection(BaseModel):
     host: str
+    port: int = Field(default=102, ge=1, le=65535)  # ISO-on-TCP; non-default for simulators/NAT
     rack: int = 0
     slot: int = 1
 

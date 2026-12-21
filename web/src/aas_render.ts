@@ -78,12 +78,18 @@ export function interfaces(submodels: SME[]): Interface[] {
       protocol: iface.idShort.replace(/^Interface/, ""),
       title: propVal(byId(iface.value, "title")),
       base: ep ? propVal(byId(ep.value, "base")) : "",
-      datapoints: (props?.value || []).map((aff: SME) => ({
-        name: propVal(byId(aff.value, "key")) || aff.idShort,
-        type: propVal(byId(aff.value, "type")),
-        unit: propVal(byId(aff.value, "unit")),
-        forms: formsOf(aff),
-      })),
+      datapoints: (props?.value || []).map((aff: SME) => {
+        // MQTT datapoints are {value, ts} objects: show the nested value's schema.
+        const nested = propVal(byId(aff.value, "type")) === "object"
+          ? byId(byId(aff.value, "properties")?.value, "value") : undefined;
+        const schema = nested || aff;
+        return {
+          name: propVal(byId(aff.value, "key")) || aff.idShort,
+          type: propVal(byId(schema.value, "type")),
+          unit: propVal(byId(schema.value, "unit")),
+          forms: formsOf(aff),
+        };
+      }),
       actions: (actions?.value || []).map((a: SME) => ({
         name: propVal(byId(a.value, "key")) || a.idShort,
         forms: formsOf(a),

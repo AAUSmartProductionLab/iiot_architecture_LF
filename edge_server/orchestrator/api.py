@@ -5,6 +5,7 @@
   GET  /api/devices             device summaries (from cached manifests)
   POST /api/gateways/register   manual fallback (mDNS unavailable)
   POST /api/provision           Web UI device config -> gateway + AAS
+  POST /api/provision/from-aid  provision a device from its Asset Interfaces Description
 """
 
 import httpx
@@ -16,6 +17,8 @@ from pydantic import BaseModel, Field
 
 from . import config, measurements
 from .aas import ids
+from .aas.aid_import import connector_from_aid
+from .aas.bindings import BindingError
 from .basyx_client import fetch_shell_with_submodels
 from .registration_service import registration_service
 from .registry import registry
@@ -284,6 +287,36 @@ async def provision(req: ProvisionReq):
         # the 500 is generated above CORSMiddleware and the browser reports it as
         # a CORS failure instead of showing the real reason.
         raise HTTPException(status_code=400, detail=f"provisioning failed: {e}")
+
+
+class ProvisionFromAidReq(BaseModel):
+    gateway_id: str
+    device_id: str
+    # The AssetInterfacesDescription submodel as AAS JSON (e.g. exported from the
+    # AASX Package Explorer, or GET /submodels/{id} of another AAS server).
+    aid: dict
+    interface: str | None = None  # idShort of the Interface to use, if there are several
+    dry_run: bool = False  # only decode: return the connector without provisioning
+    manufacturer: str | None = None
+    model: str | None = None
+    serial_number: str | None = None
+
+
+@router.post("/provision/from-aid")
+async def provision_from_aid(req: ProvisionFromAidReq):
+    """Provision a device from its AID: no addresses are typed, the AID is the contract.
+
+    The source interface (S7, Modbus TCP or OPC UA) becomes the adapter config; the
+    regenerated device AID then configures ingestion as for any other device.
+    """
+    try:
+        connector = connector_from_aid(req.aid, req.device_id, interface=req.interface)
+    except BindingError as e:
+        raise HTTPException(status_code=422, detail=f"AID not usable: {e}")
+    if req.dry_run:
+        return {"connector": connector}
+    identity = req.model_dump(include={"manufacturer", "model", "serial_number"}, exclude_none=True)
+    return await provision(ProvisionReq(gateway_id=req.gateway_id, **connector, **identity))
 
 
 @router.delete("/gateways/{gateway_id}/connectors/{device_key}")

@@ -69,6 +69,7 @@ export const PROTOCOLS: ProtocolSchema[] = [
     datatypes: ["real", "lreal", "int", "uint", "dint", "udint", "sint", "usint", "word", "dword", "bool", "bytes"],
     connection: [
       { key: "host", label: "Host", required: true },
+      { key: "port", label: "Port", default: "102", type: "number" },
       { key: "rack", label: "Rack", default: "0", type: "number" },
       { key: "slot", label: "Slot", default: "1", type: "number" },
     ],

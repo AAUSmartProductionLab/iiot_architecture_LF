@@ -112,6 +112,7 @@ class OPCUAWriteRequest(BaseModel):
 
 class S7ClientConfig(BaseModel):
     host: str
+    port: int = 102
     rack: int = 0
     slot: int = 1
 

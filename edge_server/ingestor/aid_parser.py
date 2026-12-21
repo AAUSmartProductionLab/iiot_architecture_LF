@@ -46,13 +46,18 @@ def parse_aid(submodel: dict) -> list[dict]:
             href = _prop(forms, "href") if forms else None
             if not href:
                 continue
+            # Object schema {"value", "ts"}: datatype and unit live on the nested
+            # `value` property. AIDs from before that change describe a scalar.
+            schema = aff
+            if _prop(aff, "type") == "object":
+                schema = _child(_child(aff, "properties"), "value") or aff
             out.append(
                 {
                     "device": device,
                     "datapoint": _prop(aff, "key") or aff.get("idShort"),
                     "uns_topic": href,
-                    "datatype": _prop(aff, "type"),
-                    "unit": _prop(aff, "unit"),
+                    "datatype": _prop(schema, "type"),
+                    "unit": _prop(schema, "unit") or "",
                 }
             )
     return out

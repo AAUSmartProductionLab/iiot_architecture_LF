@@ -24,6 +24,7 @@ class S7Client:
         self.host = config.host
         self.rack = config.rack
         self.slot = config.slot
+        self.port = config.port
 
         self.client = Client()
         self.connected = False
@@ -34,7 +35,7 @@ class S7Client:
 
     async def connect(self):
         # snap7 is blocking: run it in a worker thread.
-        await asyncio.to_thread(self.client.connect, self.host, self.rack, self.slot)
+        await asyncio.to_thread(self.client.connect, self.host, self.rack, self.slot, self.port)
         self.connected = await asyncio.to_thread(self.client.get_connected)
         if self.connected:
             logger.info(f"Connected to S7 {self.host} rack {self.rack} slot {self.slot}")

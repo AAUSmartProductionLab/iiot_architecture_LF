@@ -33,7 +33,7 @@ def test_aid_has_uns_topics_and_polling_time():
         ("uns/aau/lab/devices/torque", "Nm"),
         ("uns/aau/lab/devices/angle", "deg"),
     ]
-    assert json.dumps(aid).count('"pollingTime"') == 2
+    assert json.dumps(aid).count('"s7v_pollingTime"') == 2
 
 
 def test_provision_request_does_not_send_nulls():

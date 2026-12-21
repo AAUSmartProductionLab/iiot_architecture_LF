@@ -99,6 +99,7 @@ directory. Omit the host override for bridge networking. Data volumes are preser
 - [Festo simulator and Node-RED reference](tests/simulators/FESTO.md)
 - [Automated tests](tests/README.md) and [data verification](tests/evaluation/README.md)
 - [External history client example](examples/read_device_history.py)
+- [AID protocol bindings, the S7 extension and provisioning from an AID](docs/aid-bindings.md)
 
 Device AASs expose history links under **Historical data**. Open a link to read
 the last hour of stored readings, or use the example client with a device AAS ID.

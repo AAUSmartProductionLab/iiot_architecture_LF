@@ -10,15 +10,20 @@ protocol-specific `forms`). All static documentation — never values.
                    uses (Modbus, OPC UA, S7/snap7, USB, …) AND the MQTT interface
                    (the topic from which the published data can be read).
 
-The source interface is data-driven: it renders whatever `connection` fields and
-per-datapoint `address` fields are supplied, so new protocols need no code here.
+Protocols with a binding in `bindings.py` (Modbus TCP, OPC UA and the S7 extension)
+get standard IDTA 02017 form terms with semanticIds, so the AID can configure an
+adapter again (see `aid_import.py`). Other protocols fall back to rendering the
+raw `connection` and `address` fields.
 """
 
 import re
 
 from basyx.aas import model
 
-from . import ids
+from . import bindings, ids
+
+AID = "https://admin-shell.io/idta/AssetInterfacesDescription/1/0/"
+JSON_SCHEMA = "https://www.w3.org/2019/wot/json-schema#"
 
 DEFAULT_REST_ENDPOINTS = [
     {"name": "manifest", "path": "/api/manifest", "method": "GET"},
@@ -53,36 +58,72 @@ class AssetInterfacesBuilder:
         self.sf = semantic_factory
         self.ef = element_factory
 
-    def _endpoint(self, base: str, content_type: str, extra: dict | None = None):
+    def _ref(self, iri: str | None):
+        return self.sf.create_external_reference(iri) if iri else None
+
+    def _term(self, t: "bindings.Term"):
+        return self.ef.create_property(t.key, t.value, semantic_id=self._ref(t.iri))
+
+    def _endpoint(self, base: str, content_type: str, extra: dict | None = None,
+                  terms: list | None = None):
         items = [
-            self.ef.create_property("base", base),
-            self.ef.create_property("contentType", content_type),
+            self.ef.create_property("base", base, semantic_id=self._ref(bindings.TD_NS + "baseURI")),
+            self.ef.create_property("contentType", content_type,
+                                    semantic_id=self._ref(bindings.HCTL_NS + "forContentType")),
         ]
+        items += [self._term(t) for t in terms or []]
         for k, v in (extra or {}).items():
             items.append(self.ef.create_property(ids.id_short(k), v))
-        return self.ef.create_collection("EndpointMetadata", items)
+        items += self._security()
+        return self.ef.create_collection("EndpointMetadata", items,
+                                         semantic_id=self._ref(AID + "EndpointMetadata"))
+
+    def _security(self):
+        """IDTA 02017: even without security, list a nosec_sc definition and select it."""
+        ef = self.ef
+        nosec = ef.create_collection("nosec_sc", [
+            ef.create_property("scheme", "nosec", semantic_id=self._ref(bindings.TD_NS + "scheme")),
+        ], semantic_id=self._ref("https://www.w3.org/2019/wot/security#NoSecurityScheme"))
+        definitions = ef.create_collection("securityDefinitions", [nosec],
+                                           semantic_id=self._ref(bindings.TD_NS + "definesSecurityScheme"))
+        security = model.SubmodelElementList(
+            id_short="security",
+            type_value_list_element=model.ReferenceElement,
+            semantic_id=self._ref(bindings.TD_NS + "hasSecurityConfiguration"),
+            value=[model.ReferenceElement(id_short=None, value=model.ExternalReference(
+                (model.Key(model.KeyTypes.GLOBAL_REFERENCE, "nosec_sc"),)))],
+        )
+        return [security, definitions]
 
     def _forms(self, items: list):
+        terms = [t if isinstance(t, bindings.Term) else bindings.Term(ids.id_short(t[0]), t[1])
+                 for t in items]
         return self.ef.create_collection(
             "forms",
-            [self.ef.create_property(ids.id_short(k), v) for k, v in items if v is not None],
+            [self._term(t) for t in terms if t.value is not None],
+            semantic_id=self._ref(bindings.TD_NS + "hasForm"),
         )
 
-    def _property_affordance(self, dp: dict, forms):
+    def _property_affordance(self, dp: dict, forms, wot_type: str | None = None):
         ef = self.ef
         return ef.create_collection(
             ids.id_short(dp.get("name", "datapoint")),
             [
-                ef.create_property("key", dp.get("name", "")),
-                ef.create_property("title", dp.get("description") or dp.get("name", "")),
-                ef.create_property("type", dp.get("datatype", "")),
-                ef.create_property("unit", dp.get("unit", "")),
+                ef.create_property("key", dp.get("name", ""), semantic_id=self._ref(AID + "key")),
+                ef.create_property("title", dp.get("description") or dp.get("name", ""),
+                                   semantic_id=self._ref(bindings.TD_NS + "title")),
+                ef.create_property("type", wot_type or bindings.json_type(dp.get("datatype", "")),
+                                   semantic_id=self._ref("https://www.w3.org/1999/02/22-rdf-syntax-ns#type")),
+                ef.create_property("unit", dp.get("unit", ""), semantic_id=self._ref("https://schema.org/unitCode")),
+                ef.create_property("observable", True, semantic_id=self._ref(bindings.TD_NS + "isObservable")),
                 forms,
             ],
-            semantic_id=self.sf.WOT_PROPERTY_AFFORDANCE,
+            semantic_id=self._ref(AID + "PropertyDefinition"),
+            supplemental_semantic_ids=[self._ref(bindings.TD_NS + "name")],
         )
 
-    def _interface(self, id_short, title, base, content_type, endpoint_extra, props, proto_ref):
+    def _interface(self, id_short, title, base, content_type, endpoint_extra, props, proto_ref,
+                   endpoint_terms=None):
         ef, sf = self.ef, self.sf
         properties = ef.create_collection(
             "properties", props, semantic_id=sf.WOT_PROPERTY_AFFORDANCE
@@ -99,8 +140,8 @@ class AssetInterfacesBuilder:
         return ef.create_collection(
             id_short,
             [
-                ef.create_property("title", title),
-                self._endpoint(base, content_type, endpoint_extra),
+                ef.create_property("title", title, semantic_id=self._ref(bindings.TD_NS + "title")),
+                self._endpoint(base, content_type, endpoint_extra, endpoint_terms),
                 interaction,
             ],
             semantic_id=sf.INTERFACE,
@@ -174,6 +215,24 @@ class AssetInterfacesBuilder:
     def _source_interface(
         self, protocol: str, connection: dict, datapoints: list, interval: float | None = None
     ):
+        encoder = bindings.ENCODERS.get((protocol or "").lower())
+        if encoder:
+            enc = encoder(connection, datapoints, interval)
+            props = [
+                self._property_affordance(dp, self._forms(terms), wot_type)
+                for dp, terms, wot_type in zip(datapoints, enc.forms, enc.json_types)
+            ]
+            return self._interface(
+                f"Interface{_pascal(protocol)}",
+                f"Device source ({protocol})",
+                enc.base,
+                enc.content_type,
+                None,
+                props,
+                self.sf.create_external_reference(bindings.PROTOCOL_IRIS[protocol.lower()]),
+                enc.endpoint_terms,
+            )
+        # Fallback for protocols without a binding: render the raw fields.
         base = _protocol_base(protocol, connection)
         props = []
         for dp in datapoints:
@@ -199,14 +258,15 @@ class AssetInterfacesBuilder:
         base = mqtt.get("public_broker_url", "")
         props = []
         for dp in datapoints:
+            topic = dp.get("uns_topic") or dp.get("local_topic") or ""
             forms = self._forms(
                 [
-                    ("href", dp.get("uns_topic") or dp.get("local_topic") or ""),
-                    ("contentType", "application/json"),
-                    ("mqtt_topic", dp.get("uns_topic") or dp.get("local_topic") or ""),
+                    bindings.Term("href", topic, bindings.HCTL_NS + "hasTarget"),
+                    bindings.Term("contentType", "application/json", bindings.HCTL_NS + "forContentType"),
+                    bindings.Term("mqv_controlPacket", "subscribe", "https://www.w3.org/2019/wot/mqtt#ControlPacket"),
                 ]
             )
-            props.append(self._property_affordance(dp, forms))
+            props.append(self._mqtt_affordance(dp, forms))
         return self._interface(
             "InterfaceMQTT",
             "Device data (MQTT)",
@@ -215,6 +275,43 @@ class AssetInterfacesBuilder:
             None,
             props,
             self.sf.MQTT_PROTOCOL,
+        )
+
+    def _nested(self, name: str, wot_type: str, unit: str, title: str):
+        """A nested {property_name} of an object-schema datapoint (IDTA 02017 section 2.17-2.19)."""
+        ef = self.ef
+        items = [
+            ef.create_property("title", title, semantic_id=self._ref(bindings.TD_NS + "title")),
+            ef.create_property("type", wot_type, semantic_id=self._ref("https://www.w3.org/1999/02/22-rdf-syntax-ns#type")),
+        ]
+        if unit:
+            items.append(ef.create_property("unit", unit, semantic_id=self._ref("https://schema.org/unitCode")))
+        return ef.create_collection(name, items, semantic_id=self._ref(JSON_SCHEMA + "propertyName"))
+
+    def _mqtt_affordance(self, dp: dict, forms):
+        """The adapters publish {"value": <reading>, "ts": <unix seconds>}, so the MQTT
+        datapoint is an object schema with two nested properties, not a bare scalar."""
+        ef = self.ef
+        name = dp.get("name", "")
+        nested = ef.create_collection("properties", [
+            self._nested("value", bindings.json_type(dp.get("datatype", "")), dp.get("unit", ""),
+                         dp.get("description") or name),
+            self._nested("ts", "number", "s", "Acquisition time at the gateway, seconds since the Unix epoch"),
+        ], semantic_id=self._ref(JSON_SCHEMA + "properties"))
+        return ef.create_collection(
+            ids.id_short(name or "datapoint"),
+            [
+                ef.create_property("key", name, semantic_id=self._ref(AID + "key")),
+                ef.create_property("title", dp.get("description") or name,
+                                   semantic_id=self._ref(bindings.TD_NS + "title")),
+                ef.create_property("type", "object",
+                                   semantic_id=self._ref("https://www.w3.org/1999/02/22-rdf-syntax-ns#type")),
+                ef.create_property("observable", True, semantic_id=self._ref(bindings.TD_NS + "isObservable")),
+                forms,
+                nested,
+            ],
+            semantic_id=self._ref(AID + "PropertyDefinition"),
+            supplemental_semantic_ids=[self._ref(bindings.TD_NS + "name")],
         )
 
     def build_device(
