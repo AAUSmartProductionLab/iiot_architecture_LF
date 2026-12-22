@@ -208,6 +208,11 @@ function ConnectorWizard({
 
   const problems = dps.map((d) => datapointProblem(d, schema.datapoint, dps));
 
+  // Each step starts at the top of the dialog, not where the previous one was scrolled to.
+  useEffect(() => {
+    document.querySelector(".modal-body")?.scrollTo({ top: 0 });
+  }, [step]);
+
   // Interface mapping: one published value per datapoint by default (identity).
   const [mapping, setMapping] = useState<MappingDraft>({ sinks: [], computed: [] });
   const dpLike = dps.map((d) => ({ name: d.name.trim(), unit: d.unit.trim(), local_topic: d.local_topic.trim() }));

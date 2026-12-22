@@ -40,7 +40,7 @@ export function MappingEditor({
       <datalist id="unit-suggestions">
         {UNIT_SUGGESTIONS.map((u) => <option key={u} value={u} />)}
       </datalist>
-      <p className="muted" style={{ margin: 0 }}>
+      <p className="muted mapping-intro">
         What the gateway publishes. Leave everything as it is to publish each datapoint as read.
         Changes are applied in this order: scale and offset, unit conversion, rounding, type, deadband.
       </p>
@@ -52,7 +52,7 @@ export function MappingEditor({
           <div className="dp-card" key={`${s.source}-${i}`}>
             <div className="dp-card-head">
               <span className="step-no">From <code>{s.source}</code>{sourceUnit ? ` (${sourceUnit})` : ""}</span>
-              <span className="muted">{preview(s, sourceUnit, 100)}</span>
+              {changes(s, sourceUnit) && <span className="muted">e.g. {preview(s, sourceUnit, 100)}</span>}
               {first ? (
                 <Button variant="ghost" className="dp-remove" onClick={() => addSink(s.source)}>
                   + Another value
@@ -75,7 +75,7 @@ export function MappingEditor({
                 labels={{ "value-ts": "{value, ts}", value: "bare value" }}
                 onChange={(v) => setSink(i, { payload: v as SinkDraft["payload"] })} />
             </div>
-            <span className="hint">Topic <code>{sinkTopic(dp, s.name.trim(), deviceId)}</code></span>
+            <span className="mapping-topic">Topic <code>{sinkTopic(dp, s.name.trim(), deviceId)}</code></span>
           </div>
         );
       })}
@@ -118,6 +118,9 @@ export function MappingEditor({
               Evaluated each time one of them changes, once all have a value. The gateway checks the expression.
             </span>
           </div>
+          <span className="mapping-topic">
+            Topic <code>{sinkTopic(byName.get(c.sources[0]), c.name.trim(), deviceId)}</code>
+          </span>
         </div>
       ))}
 
@@ -125,6 +128,12 @@ export function MappingEditor({
       {issues.length > 0 && <div className="msg err">{issues.join("; ")}</div>}
     </div>
   );
+}
+
+/** True when the sink changes the value, so a preview is worth showing. */
+function changes(s: SinkDraft, sourceUnit: string): boolean {
+  return [s.scale, s.offset, s.round].some((v) => v.trim() !== "") || s.cast !== ""
+    || (s.unit.trim() !== "" && s.unit.trim() !== sourceUnit.trim());
 }
 
 function Text({ label, value, onChange, placeholder, hint, list }: {

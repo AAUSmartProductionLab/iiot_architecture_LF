@@ -8,6 +8,20 @@ export const BASE =
   (import.meta.env.VITE_API_BASE as string | undefined) ||
   `${window.location.protocol}//${window.location.hostname}:8000`;
 
+/** Readable text of a FastAPI error body: its `detail` string, or the messages of a
+ *  validation error list (e.g. a rejected unit or Lua expression), else the raw text. */
+export function errorDetail(text: string): string {
+  try {
+    const detail = JSON.parse(text)?.detail;
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail) && detail.length)
+      return detail.map((d) => String(d?.msg ?? JSON.stringify(d)).replace(/^Value error, /, "")).join("; ");
+  } catch {
+    /* not JSON */
+  }
+  return text;
+}
+
 async function req<T>(path: string, opts?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     headers: { "Content-Type": "application/json" },
@@ -15,7 +29,7 @@ async function req<T>(path: string, opts?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(`${res.status} ${res.statusText}${text ? ` — ${text}` : ""}`);
+    throw new Error(`${res.status} ${res.statusText}${text ? ` — ${errorDetail(text)}` : ""}`);
   }
   return (await res.json()) as T;
 }

@@ -219,7 +219,8 @@ function MappingDialog({ device, onClose, onSaved }: { device: Device; onClose: 
   );
   return (
     <Modal title={`Interface mapping: ${deviceId}`} open onClose={onClose} footer={footer} width={760}>
-      <MappingEditor draft={draft} onChange={setDraft} datapoints={datapoints} deviceId={deviceId} />
+      <MappingEditor draft={draft} onChange={(d) => { setDraft(d); setErr(null); }}
+        datapoints={datapoints} deviceId={deviceId} />
       {initial.foreign.length > 0 && (
         <p className="muted">
           Also kept unchanged: {initial.foreign.map((m) => m.sinks.map((sk) => sk.name).join(", ")).join("; ")}

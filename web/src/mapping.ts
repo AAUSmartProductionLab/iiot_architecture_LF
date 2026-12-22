@@ -171,7 +171,8 @@ export function toMappings(draft: MappingDraft, datapoints: DatapointLike[], dev
       id: name,
       sources: Object.fromEntries(c.sources.map((dp) => [luaId(dp), dp])),
       transformation: `function aimc_main(s)\n  return { [${JSON.stringify(name)}] = (${c.expression.trim()}) }\nend\n`,
-      sinks: [{ sink_id: name, name, local_topic: sinkTopic(undefined, name, deviceId), unit: c.unit.trim(),
+      // Next to the datapoints it is computed from (same topic folder as the first one).
+      sinks: [{ sink_id: name, name, local_topic: sinkTopic(byName.get(c.sources[0]), name, deviceId), unit: c.unit.trim(),
         payload: "value-ts", transform: Object.keys(transform).length ? transform : null }],
     });
   }
@@ -217,7 +218,7 @@ export function preview(s: SinkDraft, sourceUnit: string, input: number): string
   v = v * conv[0] + conv[1];
   if (round !== undefined) v = Number(v.toFixed(round));
   if (s.cast === "integer") v = Math.round(v);
-  const shown = s.cast === "boolean" ? String(v !== 0) : String(Number(v.toPrecision(12)));
+  const shown = s.cast === "boolean" ? String(v !== 0) : String(Number(v.toPrecision(6)));
   return `${input} → ${shown}${s.unit ? " " + s.unit : ""}`;
 }
 
