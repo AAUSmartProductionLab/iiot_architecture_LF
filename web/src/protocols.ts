@@ -81,7 +81,55 @@ export const PROTOCOLS: ProtocolSchema[] = [
       { key: "size", label: "Size (bytes)", default: "0", type: "number", hint: "Only used for bytes; other types have a fixed size" },
     ],
   },
+  {
+    id: "ads",
+    label: "Beckhoff ADS (TwinCAT)",
+    datatypes: ["real", "lreal", "sint", "usint", "int", "uint", "dint", "udint", "lint", "ulint",
+      "byte", "word", "dword", "lword", "bool", "string", "wstring"],
+    connection: [
+      { key: "host", label: "Host", required: true, hint: "The PLC needs a route to this gateway (TwinCAT: SYSTEM > Routes)" },
+      { key: "ams_net_id", label: "AMS Net ID of the PLC", hint: "Empty = <host>.1.1" },
+      { key: "ams_port", label: "AMS port", default: "851", type: "number", hint: "851 = first TwinCAT 3 runtime, 801 = TwinCAT 2" },
+      { key: "local_ams_net_id", label: "AMS Net ID of the gateway", hint: "Empty = <gateway IP>.1.1. Use the one in the PLC's route" },
+    ],
+    datapoint: [
+      { key: "symbol", label: "Symbol", hint: "PLC variable, e.g. MAIN.fTemperature or GVL.aValues[3]" },
+      { key: "index_group", label: "Index group", type: "number", hint: "Only without a symbol" },
+      { key: "index_offset", label: "Index offset", type: "number", hint: "Only without a symbol" },
+      { key: "length", label: "String length", default: "80", type: "number", hint: "Only used for string / wstring" },
+    ],
+  },
+  {
+    id: "http",
+    label: "HTTP / REST (JSON)",
+    datatypes: ["float64", "int64", "bool", "string"],
+    connection: [
+      { key: "base_url", label: "Base URL", default: "http://host", required: true, hint: "Devices that need a login are not supported" },
+      { key: "verify_tls", label: "Check certificate", default: "true", options: ["true", "false"], hint: "false only for https with a self-signed certificate" },
+    ],
+    datapoint: [
+      { key: "path", label: "Path", hint: "Relative to the base URL, e.g. api/status" },
+      { key: "value_path", label: "Value in the JSON", hint: "e.g. /meters/0/power. Empty = the whole response" },
+    ],
+  },
+  {
+    id: "mqtt",
+    label: "MQTT (device publishes itself)",
+    datatypes: ["float64", "int64", "bool", "string"],
+    connection: [
+      { key: "host", label: "Broker host", required: true, hint: "The broker the device publishes to" },
+      { key: "port", label: "Port", default: "1883", type: "number" },
+    ],
+    datapoint: [
+      { key: "topic", label: "Device topic", required: true, hint: "The topic the device uses, without wildcards" },
+      { key: "value_path", label: "Value in the JSON", hint: "e.g. /power/total. Empty = the whole message" },
+      { key: "qos", label: "QoS", default: "0", type: "number", options: ["0", "1", "2"] },
+    ],
+  },
 ];
+
+/** Values arrive when the device sends them, so a polling interval has no effect. */
+export const isPushed = (protocol: string | null | undefined): boolean => protocol === "mqtt";
 
 export function schemaFor(id: string): ProtocolSchema {
   return PROTOCOLS.find((p) => p.id === id) ?? PROTOCOLS[0];

@@ -1,5 +1,5 @@
 import {
-  CASTS, type ComputedDraft, type DatapointLike, defaultSink, luaId, type MappingDraft, preview,
+  AGGREGATES, CASTS, type ComputedDraft, type DatapointLike, defaultSink, luaId, type MappingDraft, preview,
   problems, sinkTopic, type SinkDraft, UNIT_SUGGESTIONS,
 } from "../mapping";
 import { Button } from "./ui";
@@ -42,7 +42,8 @@ export function MappingEditor({
       </datalist>
       <p className="muted mapping-intro">
         What the gateway publishes. Leave everything as it is to publish each datapoint as read.
-        Changes are applied in this order: scale and offset, unit conversion, rounding, type, deadband.
+        Changes are applied in this order: scale and offset, unit conversion, valid
+        range, averaging, rounding, value names, type, deadband.
       </p>
       {draft.sinks.map((s, i) => {
         const dp = byName.get(s.source);
@@ -52,7 +53,9 @@ export function MappingEditor({
           <div className="dp-card" key={`${s.source}-${i}`}>
             <div className="dp-card-head">
               <span className="step-no">From <code>{s.source}</code>{sourceUnit ? ` (${sourceUnit})` : ""}</span>
-              {changes(s, sourceUnit) && <span className="muted">e.g. {preview(s, sourceUnit, 100)}</span>}
+              {changes(s, sourceUnit) && (
+                <span className="muted">e.g. {preview(s, sourceUnit, s.value_map.trim() ? 1 : 100)}</span>
+              )}
               {first ? (
                 <Button variant="ghost" className="dp-remove" onClick={() => addSink(s.source)}>
                   + Another value
@@ -75,6 +78,29 @@ export function MappingEditor({
                 labels={{ "value-ts": "{value, ts}", value: "bare value" }}
                 onChange={(v) => setSink(i, { payload: v as SinkDraft["payload"] })} />
             </div>
+            <details className="mapping-more" open={hasMore(s) || undefined}>
+              <summary>Valid range, averaging, value names, meaning</summary>
+              <div className="field-grid mapping-grid">
+                <Text label="Minimum" value={s.min} onChange={(v) => setSink(i, { min: v })} />
+                <Text label="Maximum" value={s.max} onChange={(v) => setSink(i, { max: v })} />
+                <Select label="Outside the range" value={s.out_of_range} options={["drop", "clamp"]}
+                  labels={{ drop: "do not publish", clamp: "limit to the range" }}
+                  onChange={(v) => setSink(i, { out_of_range: v as SinkDraft["out_of_range"] })} />
+                <Text label="Repeat after (s)" value={s.heartbeat} placeholder="never"
+                  onChange={(v) => setSink(i, { heartbeat: v })} hint="also when unchanged" />
+                <Select label="Aggregate" value={s.aggregate} options={AGGREGATES} labels={{ "": "every value" }}
+                  onChange={(v) => setSink(i, { aggregate: v })} />
+                <Text label="Window (s)" value={s.window} onChange={(v) => setSink(i, { window: v })} />
+                <div className="mapping-wide">
+                  <Text label="Value names" value={s.value_map} placeholder="0 = idle, 1 = running, * = unknown"
+                    onChange={(v) => setSink(i, { value_map: v })} />
+                </div>
+                <div className="mapping-wide">
+                  <Text label="Semantic ID" value={s.semantic_id} placeholder="0173-1#02-…"
+                    onChange={(v) => setSink(i, { semantic_id: v })} hint="ECLASS or IEC CDD identifier, or a web address" />
+                </div>
+              </div>
+            </details>
             <span className="mapping-topic">Topic <code>{sinkTopic(dp, s.name.trim(), deviceId)}</code></span>
           </div>
         );
@@ -132,8 +158,12 @@ export function MappingEditor({
 
 /** True when the sink changes the value, so a preview is worth showing. */
 function changes(s: SinkDraft, sourceUnit: string): boolean {
-  return [s.scale, s.offset, s.round].some((v) => v.trim() !== "") || s.cast !== ""
+  return [s.scale, s.offset, s.round, s.min, s.max, s.value_map].some((v) => v.trim() !== "") || s.cast !== ""
     || (s.unit.trim() !== "" && s.unit.trim() !== sourceUnit.trim());
+}
+
+function hasMore(s: SinkDraft): boolean {
+  return [s.min, s.max, s.window, s.aggregate, s.value_map, s.heartbeat, s.semantic_id].some((v) => v.trim() !== "");
 }
 
 function Text({ label, value, onChange, placeholder, hint, list }: {

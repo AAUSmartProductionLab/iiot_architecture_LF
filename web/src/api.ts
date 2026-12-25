@@ -47,6 +47,25 @@ export interface ProvisionPayload {
   manufacturer?: string;
   model?: string;
   serial_number?: string;
+  /** Also write the published values into the device's AAS (docs/live-values.md). */
+  live_values?: boolean;
+}
+
+/** What the server made of a file that describes a device. */
+export interface ImportedDevice {
+  format: "aas" | "aasx" | "td" | "s7-db" | "s7-tags" | "csv";
+  connector: {
+    device_id: string;
+    protocol: string;
+    /** Empty for PLC exports, which do not say where the PLC is. */
+    connection: Record<string, unknown>;
+    interval?: number;
+    datapoints: { name: string; datatype?: string; unit?: string; local_topic?: string; description?: string;
+      semantic_id?: string; address: Record<string, unknown> }[];
+    mappings?: Mapping[];
+  };
+  identity: { manufacturer?: string; model?: string; serial_number?: string };
+  warnings: string[];
 }
 
 export interface OpcuaNode {
@@ -92,6 +111,12 @@ export const api = {
     }),
   provision: (payload: ProvisionPayload) =>
     req("/api/provision", { method: "POST", body: JSON.stringify(payload) }),
+  importFile: (deviceId: string, contentBase64: string, options: { db_number?: number; interface?: string }) =>
+    req<ImportedDevice>("/api/import", {
+      method: "POST",
+      body: JSON.stringify({ device_id: deviceId, content_base64: contentBase64, ...options }),
+    }),
+  thingDescriptionUrl: (aasId: string) => `${BASE}/api/aas/td?id=${encodeURIComponent(aasId)}`,
   deprovision: (gatewayId: string, deviceKey: string) =>
     req(
       `/api/gateways/${encodeURIComponent(gatewayId)}/connectors/${encodeURIComponent(deviceKey)}`,

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { test } from "node:test";
-import { defaultSink, fromMappings, isIdentity, preview, problems, toMappings } from "../src/mapping.ts";
+import { defaultSink, formatValueMap, fromMappings, isIdentity, parseValueMap, preview, problems, toMappings } from "../src/mapping.ts";
 
 const DPS = [
   { name: "torque_raw", unit: "", local_topic: "devices/cell/torque_raw" },
@@ -37,6 +37,35 @@ test("scaling, renaming, unit conversion and a computed value", () => {
   const back = fromMappings(m, DPS);
   assert.deepEqual(back.foreign, []);
   assert.deepEqual(toMappings(back.draft, DPS, "cell"), m);
+});
+
+test("range, averaging, value names, heartbeat and semantic id survive editing", () => {
+  const d = identity();
+  d.sinks[0] = { ...d.sinks[0], min: "0", max: "50", out_of_range: "clamp", window: "10", aggregate: "mean",
+    heartbeat: "60", semantic_id: "0173-1#02-BAA120#008" };
+  d.sinks[1] = { ...d.sinks[1], value_map: '0 = idle, 1 = "2", 3 = 4, * = "a, b"' };
+  assert.deepEqual(problems(d, DPS), []);
+  const m = toMappings(d, DPS, "cell");
+  assert.deepEqual(m[0].sinks[0].transform,
+    { min: 0, max: 50, out_of_range: "clamp", window: 10, aggregate: "mean", heartbeat: 60 });
+  assert.equal(m[0].sinks[0].semantic_id, "0173-1#02-BAA120#008");
+  assert.deepEqual(m[1].sinks[0].transform, { value_map: { "0": "idle", "1": "2", "3": 4, "*": "a, b" } });
+  assert.deepEqual(toMappings(fromMappings(m, DPS).draft, DPS, "cell"), m);
+  // A computed value with settings its editor does not have is kept whole.
+  const computed = { id: "c", sources: { a: "torque_raw" }, transformation: 'function aimc_main(s)\n  return { ["c"] = (s.a) }\nend\n',
+    sinks: [{ sink_id: "c", name: "c", local_topic: "devices/cell/c", transform: { min: 1 } }] };
+  assert.deepEqual(fromMappings([computed], DPS).foreign, [computed]);
+});
+
+test("value names and their problems", () => {
+  for (const text of ["idle", "0 =", "= x", "0 = a, 0 = b", '0 = "a', ""]) assert.equal(parseValueMap(text), null, text);
+  assert.deepEqual(parseValueMap("true = open,false=closed,"), { true: "open", false: "closed" });
+  assert.equal(formatValueMap({ "0": "1", "1": 1, "2": true, "3": "x=y" }), '0 = "1", 1 = 1, 2 = true, 3 = "x=y"');
+  const d = identity();
+  d.sinks[0] = { ...d.sinks[0], min: "5", max: "1", window: "3", value_map: "nonsense" };
+  assert.equal(problems(d, DPS).length, 3);
+  assert.equal(preview({ ...defaultSink(DPS[0]), value_map: "1 = on" }, "", 1), "1 → on");
+  assert.equal(preview({ ...defaultSink(DPS[0]), max: "50" }, "", 100), "100 → not published");
 });
 
 test("hand-written Lua is kept as foreign", () => {

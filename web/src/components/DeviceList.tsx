@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api } from "../api";
 import type { ConnectorStatus, Device, Measurement } from "../types";
 import { fromMappings, type MappingDraft, problems as mappingProblems, toMappings } from "../mapping";
+import { isPushed } from "../protocols";
 import { MappingEditor } from "./MappingEditor";
 import { Modal } from "./Modal";
 import { Badge, Button, ConnState } from "./ui";
@@ -60,7 +61,8 @@ export function DeviceList({
                 <div className="row-actions">
                   <ConnState state={status?.state} reason={status?.reason} />
                   <span className="muted">
-                    polls every {Math.round((d.interval ?? 2) * 1000)} ms
+                    {isPushed(d.protocol) ? "sent by the device" : `polls every ${Math.round((d.interval ?? 2) * 1000)} ms`}
+                    {d.live_values ? ", live in the AAS" : ""}
                   </span>
                 </div>
 
@@ -180,6 +182,7 @@ function MappingDialog({ device, onClose, onSaved }: { device: Device; onClose: 
   const [draft, setDraft] = useState<MappingDraft>(initial.draft);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [liveValues, setLiveValues] = useState(!!device.live_values);
   const deviceId = device.device_id ?? device.device_key;
   const issues = mappingProblems(draft, datapoints);
 
@@ -199,6 +202,7 @@ function MappingDialog({ device, onClose, onSaved }: { device: Device; onClose: 
         interval: device.interval ?? undefined,
         datapoints: device.datapoints as unknown as Record<string, unknown>[],
         mappings,
+        live_values: liveValues,
         manufacturer: device.manufacturer ?? undefined,
         model: device.model ?? undefined,
         serial_number: device.serial_number ?? undefined,
@@ -221,6 +225,10 @@ function MappingDialog({ device, onClose, onSaved }: { device: Device; onClose: 
     <Modal title={`Interface mapping: ${deviceId}`} open onClose={onClose} footer={footer} width={760}>
       <MappingEditor draft={draft} onChange={(d) => { setDraft(d); setErr(null); }}
         datapoints={datapoints} deviceId={deviceId} />
+      <label className="check-row">
+        <input type="checkbox" checked={liveValues} onChange={(e) => setLiveValues(e.target.checked)} />
+        Also write the values into the device's AAS
+      </label>
       {initial.foreign.length > 0 && (
         <p className="muted">
           Also kept unchanged: {initial.foreign.map((m) => m.sinks.map((sk) => sk.name).join(", ")).join("; ")}

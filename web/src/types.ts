@@ -46,6 +46,8 @@ export interface Device {
   datapoints: Datapoint[];
   /** Interface mapping the gateway runs; empty = every datapoint published as read. */
   mappings?: Mapping[];
+  /** The published values are also written into the device's AAS. */
+  live_values?: boolean;
   manufacturer?: string | null;
   model?: string | null;
   serial_number?: string | null;

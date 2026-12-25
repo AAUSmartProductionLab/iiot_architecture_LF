@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
-import { api, type OpcuaNode } from "../api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api, type ImportedDevice, type OpcuaNode } from "../api";
 import { OpcuaBrowser } from "./OpcuaBrowser";
-import { COMMON_DATATYPES, defaults, type Field, PROTOCOLS, schemaFor } from "../protocols";
+import { COMMON_DATATYPES, defaults, type Field, isPushed, PROTOCOLS, schemaFor } from "../protocols";
 import { Modal } from "./Modal";
 import { MappingEditor } from "./MappingEditor";
 import { Button } from "./ui";
-import { defaultSink, type MappingDraft, problems as mappingProblems, toMappings } from "../mapping";
+import { defaultSink, fromMappings, type Mapping, type MappingDraft, problems as mappingProblems, toMappings } from "../mapping";
 
 const STEPS = ["Device", "Connection", "Datapoints", "Mapping", "Review"];
 
@@ -24,12 +24,16 @@ interface DpDraft {
   /** True once the user typed a topic themselves, so renaming stops auto-filling it. */
   topicEdited: boolean;
   address: Record<string, string>;
+  semantic_id: string;
+  /** From an imported file, e.g. the comment of a PLC variable. */
+  description?: string;
 }
 
 let nextUid = 1;
 
 function newDatapoint(datatype: string, address: Record<string, string>): DpDraft {
-  return { uid: nextUid++, name: "", datatype, unit: "", local_topic: "", topicEdited: false, address: { ...address } };
+  return { uid: nextUid++, name: "", datatype, unit: "", local_topic: "", topicEdited: false, address: { ...address },
+    semantic_id: "" };
 }
 
 /** Validation message for one datapoint, or null when it is complete. */
@@ -42,8 +46,31 @@ function datapointProblem(dp: DpDraft, fields: Field[], all: DpDraft[]): string 
     return `duplicate topic "${topic}"`;
   const missing = fields.find((f) => f.required && !(dp.address[f.key] ?? "").trim());
   if (missing) return `${missing.label} is required`;
+  if ("symbol" in dp.address && !dp.address.symbol.trim() && !(dp.address.index_group && dp.address.index_offset))
+    return "enter a symbol, or an index group and offset";
   return null;
 }
+
+const text = (v: unknown): string => (v === undefined || v === null ? "" : String(v));
+
+/** Protocol fields of an imported connector as the form's strings. */
+function fieldValues(fields: Field[], values: Record<string, unknown>): Record<string, string> {
+  return Object.fromEntries(fields.map((f) => [f.key, f.key in values ? text(values[f.key]) : f.default ?? ""]));
+}
+
+async function toBase64(file: File): Promise<string> {
+  const url = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+  return url.slice(url.indexOf(",") + 1);
+}
+
+const FORMATS: Record<ImportedDevice["format"], string> = {
+  aas: "AAS", aasx: "AASX package", td: "Thing Description", "s7-db": "data block source", "s7-tags": "PLC tag table", csv: "CSV",
+};
 
 function FieldInput({
   field,
@@ -156,12 +183,17 @@ function ConnectorWizard({
   const [phase, setPhase] = useState<"form" | "checking" | "done">("form");
   const [verdict, setVerdict] = useState<{ state: string; reason?: string | null } | null>(null);
 
-  // Reset the protocol-specific fields whenever the protocol changes.
-  useEffect(() => {
-    setConn(defaults(schema.connection));
-    const dts = schema.datatypes.length ? schema.datatypes : COMMON_DATATYPES;
-    setDps([newDatapoint(dts[0], defaults(schema.datapoint))]);
-  }, [schema]);
+  // Another protocol has other fields: start over with its defaults.
+  const changeProtocol = (id: string) => {
+    const next = schemaFor(id);
+    setProtocol(id);
+    setConn(defaults(next.connection));
+    setDps([newDatapoint((next.datatypes.length ? next.datatypes : COMMON_DATATYPES)[0], defaults(next.datapoint))]);
+    setMapping({ sinks: [], computed: [] });
+    setKept([]);
+    known.current.clear();
+    setImported(null);
+  };
 
   // Device id is optional: when left blank it is auto-named, tied to the gateway.
   const autoId = useMemo(() => autoDeviceId(gatewayId, protocol), [gatewayId, protocol]);
@@ -206,6 +238,49 @@ function ConnectorWizard({
     return blank >= 0 ? list.map((d, i) => i === blank ? dp : d) : [...list, dp];
   });
 
+  // Import: a file fills in the whole form, which can then be edited as usual.
+  const [imported, setImported] = useState<{ file: string; result: ImportedDevice } | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [dbNumber, setDbNumber] = useState("");
+
+  async function importFile(file: File) {
+    setImporting(true);
+    setMsg(null);
+    try {
+      const result = await api.importFile(effectiveDeviceId, await toBase64(file),
+        dbNumber.trim() ? { db_number: Number(dbNumber) } : {});
+      // An automatic id names the protocol, which only the file told us.
+      const id = ident.device_id.trim() || autoDeviceId(gatewayId, result.connector.protocol);
+      const c: ImportedDevice["connector"] = JSON.parse(
+        JSON.stringify(result.connector).split(`"devices/${effectiveDeviceId}/`).join(`"devices/${id}/`));
+      const next = schemaFor(c.protocol);
+      setProtocol(c.protocol);
+      setIdent({ device_id: id, manufacturer: result.identity.manufacturer ?? ident.manufacturer,
+        model: result.identity.model ?? ident.model, serial_number: result.identity.serial_number ?? ident.serial_number });
+      setConn(fieldValues(next.connection, c.connection));
+      if (c.interval) setIntervalMs(String(Math.max(MIN_INTERVAL_MS, Math.round(c.interval * 1000))));
+      setDps(c.datapoints.map((d) => ({ uid: nextUid++, name: d.name, datatype: d.datatype ?? next.datatypes[0],
+        unit: d.unit ?? "", local_topic: d.local_topic ?? "", topicEdited: true,
+        address: fieldValues(next.datapoint, d.address), semantic_id: d.semantic_id ?? "", description: d.description })));
+      known.current.clear();
+      if (c.mappings?.length) {
+        const { draft, foreign } = fromMappings(c.mappings, c.datapoints);
+        setMapping(draft);
+        setKept(foreign);
+        // A datapoint the file's mapping does not publish stays unpublished.
+        c.datapoints.forEach((d) => known.current.add(d.name));
+      } else {
+        setMapping({ sinks: [], computed: [] });
+        setKept([]);
+      }
+      setImported({ file: file.name, result });
+    } catch (err) {
+      setMsg({ kind: "err", text: String(err).replace(/^Error: \d+ [^—]*— /, "") });
+    } finally {
+      setImporting(false);
+    }
+  }
+
   const problems = dps.map((d) => datapointProblem(d, schema.datapoint, dps));
 
   // Each step starts at the top of the dialog, not where the previous one was scrolled to.
@@ -215,18 +290,23 @@ function ConnectorWizard({
 
   // Interface mapping: one published value per datapoint by default (identity).
   const [mapping, setMapping] = useState<MappingDraft>({ sinks: [], computed: [] });
+  // Mappings from an imported file that the editor cannot show (hand-written Lua).
+  const [kept, setKept] = useState<Mapping[]>([]);
+  const known = useRef(new Set<string>());
+  const [liveValues, setLiveValues] = useState(false);
   const dpLike = dps.map((d) => ({ name: d.name.trim(), unit: d.unit.trim(), local_topic: d.local_topic.trim() }));
   // Keep the mapping in step with the datapoints: new ones get a default value,
   // removed ones lose theirs, edits to existing ones are kept.
   const syncMapping = () =>
     setMapping((m) => {
       const names = new Set(dpLike.map((d) => d.name));
-      const kept = m.sinks.filter((s) => names.has(s.source));
-      const added = dpLike.filter((d) => !kept.some((s) => s.source === d.name)).map(defaultSink);
-      return { sinks: [...kept, ...added],
+      const current = m.sinks.filter((s) => names.has(s.source));
+      const added = dpLike.filter((d) => !known.current.has(d.name) && !current.some((s) => s.source === d.name))
+        .map(defaultSink);
+      return { sinks: [...current, ...added],
         computed: m.computed.map((c) => ({ ...c, sources: c.sources.filter((n) => names.has(n)) })) };
     });
-  const mappings = toMappings(mapping, dpLike, effectiveDeviceId);
+  const mappings = [...toMappings(mapping, dpLike, effectiveDeviceId, kept.length > 0), ...kept];
 
   const canNext =
     step === 1
@@ -257,8 +337,11 @@ function ConnectorWizard({
           unit: d.unit.trim(),
           local_topic: d.local_topic.trim(),
           address: coerce(schema.datapoint, d.address),
+          ...(d.semantic_id.trim() ? { semantic_id: d.semantic_id.trim() } : {}),
+          ...(d.description ? { description: d.description } : {}),
         })),
         mappings,
+        live_values: liveValues,
       })) as { connector?: { device_key?: string } };
       onDone();
       setPhase("checking");
@@ -333,10 +416,42 @@ function ConnectorWizard({
       </div>
 
       {step === 0 && (
+        <div className="import-box">
+          <p className="muted">
+            Fill in the form from a file: an AAS (.aasx, .json), a W3C Thing Description, a TIA Portal data block
+            source or tag table, or a CSV. Or continue without one.
+          </p>
+          <div className="field-grid">
+            <div className="field">
+              <label>File</label>
+              <input type="file" accept=".aasx,.json,.jsonld,.db,.scl,.xlsx,.csv,.sdf,.txt" disabled={importing}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = ""; // the same file can be chosen again, e.g. with a DB number
+                  if (file) void importFile(file);
+                }} />
+            </div>
+            <div className="field">
+              <label>DB number</label>
+              <input type="number" value={dbNumber} onChange={(e) => setDbNumber(e.target.value)} />
+              <span className="hint">Only for a data block source, which does not contain it. Enter it first.</span>
+            </div>
+          </div>
+          {importing && <p className="muted">Reading the file…</p>}
+          {imported && (
+            <div className="msg ok">
+              Read {imported.result.connector.datapoints.length} datapoint(s) from {imported.file} ({FORMATS[imported.result.format]}).
+              {Object.keys(imported.result.connector.connection).length === 0 && " The file does not say where the device is: enter it in the next step."}
+              {imported.result.warnings.map((w) => <div key={w}>Note: {w}</div>)}
+            </div>
+          )}
+        </div>
+      )}
+      {step === 0 && (
         <div className="field-grid">
           <div className="field">
             <label>Protocol</label>
-            <select value={protocol} onChange={(e) => setProtocol(e.target.value)}>
+            <select value={protocol} onChange={(e) => changeProtocol(e.target.value)}>
               {PROTOCOLS.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.label}
@@ -369,7 +484,7 @@ function ConnectorWizard({
           {schema.connection.map((f) => (
             <FieldInput key={f.key} field={f} value={conn[f.key] ?? ""} onChange={(v) => setConn({ ...conn, [f.key]: v })} />
           ))}
-          <div className="field">
+          {!isPushed(protocol) && <div className="field">
             <label>Polling interval (ms)</label>
             <input
               type="number"
@@ -380,10 +495,10 @@ function ConnectorWizard({
             />
             <span className={intervalOk ? "hint" : "hint dp-problem"}>
               {intervalOk
-                ? "How often every datapoint is read. Shorter catches faster changes but loads the PLC more."
+                ? "How often every datapoint is read. Shorter catches faster changes but loads the device more."
                 : `Must be at least ${MIN_INTERVAL_MS} ms`}
             </span>
-          </div>
+          </div>}
         </div>
       )}
 
@@ -417,7 +532,7 @@ function ConnectorWizard({
                 <div className="field">
                   <label>Datatype</label>
                   <select value={d.datatype} onChange={(e) => updateDp(d.uid, { datatype: e.target.value })}>
-                    {datatypes.map((dt) => (
+                    {(datatypes.includes(d.datatype) ? datatypes : [d.datatype, ...datatypes]).map((dt) => (
                       <option key={dt} value={dt}>{dt}</option>
                     ))}
                   </select>
@@ -437,6 +552,12 @@ function ConnectorWizard({
                 {schema.datapoint.map((f) => (
                   <FieldInput key={f.key} field={f} value={d.address[f.key] ?? ""} onChange={(v) => updateAddr(d.uid, f.key, v)} />
                 ))}
+                <div className="field">
+                  <label>Semantic ID</label>
+                  <input value={d.semantic_id} onChange={(e) => updateDp(d.uid, { semantic_id: e.target.value })}
+                    placeholder="0173-1#02-…" />
+                  <span className="hint">What the value means: ECLASS, IEC CDD or a web address. Optional</span>
+                </div>
               </div>
             </div>
           ))}
@@ -447,7 +568,18 @@ function ConnectorWizard({
       )}
 
       {step === 3 && (
-        <MappingEditor draft={mapping} onChange={setMapping} datapoints={dpLike} deviceId={effectiveDeviceId} />
+        <>
+          <MappingEditor draft={mapping} onChange={setMapping} datapoints={dpLike} deviceId={effectiveDeviceId} />
+          {kept.length > 0 && (
+            <p className="muted">
+              Also from the file, unchanged: {kept.flatMap((m) => m.sinks.map((sk) => sk.name)).join(", ")}.
+            </p>
+          )}
+          <label className="check-row">
+            <input type="checkbox" checked={liveValues} onChange={(e) => setLiveValues(e.target.checked)} />
+            Also write the values into the device's AAS, for clients that only read submodels
+          </label>
+        </>
       )}
 
       {step === 4 && (
@@ -465,7 +597,8 @@ function ConnectorWizard({
             {schema.connection.map((f) => (
               <DtDd key={f.key} k={f.label} v={conn[f.key]} />
             ))}
-            <dt>Polling interval</dt><dd>{intervalNum} ms</dd>
+            {!isPushed(protocol) && <><dt>Polling interval</dt><dd>{intervalNum} ms</dd></>}
+            {liveValues && <><dt>Live values in the AAS</dt><dd>yes</dd></>}
           </dl>
           <table className="dp-review">
             <thead>

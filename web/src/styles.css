@@ -299,3 +299,10 @@ code { color: var(--muted); }
 .mapping-intro { margin: 0; font-size: 13px; }
 .mapping-topic { font-size: 11px; color: var(--muted); }
 .dc-foot { display: flex; gap: 8px; }
+.mapping-more { margin: 10px 0 4px; }
+.mapping-more summary { font-size: 12px; color: var(--muted); cursor: pointer; margin-bottom: 8px; }
+.mapping-wide { grid-column: span 2; }
+.import-box { border: 1px dashed var(--border); border-radius: 8px; padding: 12px; margin-bottom: 14px; }
+.import-box p { margin: 0 0 10px; font-size: 13px; }
+.check-row { display: flex; align-items: center; gap: 8px; font-size: 13px; margin-top: 14px; cursor: pointer; }
+.check-row input { width: auto; min-width: 0; margin: 0; }

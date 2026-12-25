@@ -55,8 +55,25 @@ export interface Datapoint {
   name: string;
   type: string;
   unit: string;
+  /** Where the value is in a JSON payload, e.g. "/meters/0/power"; empty for {value, ts}. */
+  path: string;
   forms: Record<string, string>;
 }
+
+/** The schema of the value inside a payload: `value` of {value, ts}, else the one nested value. */
+function valueSchema(aff: SME): { schema: SME; path: string } {
+  let schema = aff, path = "";
+  for (;;) {
+    const members: SME[] = byId(schema.value, "properties")?.value || [];
+    const own = byId(members, "value");
+    if (own && byId(members, "ts")) return { schema: own, path };
+    const next = members.length === 1 ? members[0] : members.length ? undefined : byId(schema.value, "items");
+    if (!next) return { schema, path };
+    path += `/${propVal(byId(next.value, "key")) || (next.idShort === "items" ? "*" : next.idShort)}`;
+    schema = next;
+  }
+}
+
 export interface Interface {
   idShort: string;
   protocol: string;
@@ -79,14 +96,12 @@ export function interfaces(submodels: SME[]): Interface[] {
       title: propVal(byId(iface.value, "title")),
       base: ep ? propVal(byId(ep.value, "base")) : "",
       datapoints: (props?.value || []).map((aff: SME) => {
-        // MQTT datapoints are {value, ts} objects: show the nested value's schema.
-        const nested = propVal(byId(aff.value, "type")) === "object"
-          ? byId(byId(aff.value, "properties")?.value, "value") : undefined;
-        const schema = nested || aff;
+        const { schema, path } = valueSchema(aff);
         return {
           name: propVal(byId(aff.value, "key")) || aff.idShort,
           type: propVal(byId(schema.value, "type")),
           unit: propVal(byId(schema.value, "unit")),
+          path,
           forms: formsOf(aff),
         };
       }),
@@ -119,18 +134,30 @@ export function mappings(submodels: SME[]): MappingRow[] {
     return (byId(c.value, "Sinks")?.value || []).map((s: SME) => {
       const k = keys(byId(s.value, "Sink"));
       const t = Object.fromEntries((byId(s.value, "ValueTransform")?.value || [])
-        .map((e: SME) => [e.idShort, propVal(e)]));
+        .map((e: SME) => [e.idShort, Array.isArray(e.value) ? "" : propVal(e)]));
+      const names = (byId(byId(s.value, "ValueTransform")?.value, "ValueMap")?.value || [])
+        .map((e: SME) => `${propVal(byId(e.value, "SourceValue"))} = ${propVal(byId(e.value, "SinkValue"))}`);
       const parts: string[] = lua ? ["Lua"] : [];
       if (t.Scale) parts.push(`× ${t.Scale}`);
       if (t.Offset) parts.push(`+ ${t.Offset}`);
       if (t.SourceUnit && t.SinkUnit) parts.push(`${t.SourceUnit} → ${t.SinkUnit}`);
+      if (t.Min || t.Max) parts.push(`${t.OutOfRange === "clamp" ? "limited to" : "only"} ${t.Min || "…"} to ${t.Max || "…"}`);
+      if (t.Window) parts.push(`${t.Aggregate} over ${t.Window} s`);
       if (t.Round) parts.push(`round ${t.Round}`);
       if (t.Cast) parts.push(`as ${t.Cast}`);
+      if (names.length) parts.push(names.join("; "));
       if (t.Deadband) parts.push(`deadband ${t.Deadband}`);
+      if (t.Heartbeat) parts.push(`repeated after ${t.Heartbeat} s`);
       return { sources, sink: k[k.length - 1] || "?", transform: parts.join(", ") || "as read",
         payload: propVal(byId(s.value, "PayloadFormat")) || "value-ts" };
     });
   });
+}
+
+/** OperationalData: the values the server keeps in the AAS (docs/live-values.md). */
+export function liveValues(submodels: SME[]): { name: string; value: string; semantic: string }[] {
+  return (submodel(submodels, "OperationalData")?.submodelElements || []).map((e: SME) => ({
+    name: e.idShort, value: propVal(e), semantic: e.semanticId?.keys?.[0]?.value ?? "" }));
 }
 
 export interface Topology {

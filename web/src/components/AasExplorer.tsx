@@ -95,6 +95,8 @@ export function AasExplorer({
                 <Button variant="ghost" onClick={() => setRaw(!raw)} style={{ marginBottom: 10 }}>
                   {raw ? "Rendered view" : "Raw JSON"}
                 </Button>
+                <a className="muted" style={{ marginLeft: 12, fontSize: 13 }} target="_blank" rel="noopener noreferrer"
+                  href={api.thingDescriptionUrl(bundle.shell.id)}>W3C Thing Description</a>
                 {raw ? (
                   <pre>{JSON.stringify(bundle, null, 2)}</pre>
                 ) : (
@@ -154,6 +156,7 @@ function Rendered({
   const ifaces = aas.interfaces(bundle.submodels);
   const history = aas.historyLinks(bundle.submodels);
   const mapping = aas.mappings(bundle.submodels);
+  const live = aas.liveValues(bundle.submodels);
   const sysId =
     sel.kind === "device" && sel.device.gateway_serial
       ? `${sel.device.gateway_serial}_${sel.device.device_key}`
@@ -206,6 +209,16 @@ function Rendered({
           </tr>)}</tbody>
         </table>
       </section>}
+      {live.length > 0 && <section>
+        <h3>Operational data</h3>
+        <p className="muted">Values stored in the AAS itself, as they were when this page was opened.</p>
+        <table>
+          <thead><tr><th>Value</th><th>In the AAS</th><th>Semantic ID</th></tr></thead>
+          <tbody>{live.map(v => <tr key={v.name}>
+            <td><code>{v.name}</code></td><td>{v.value || "none yet"}</td><td className="muted">{v.semantic || "—"}</td>
+          </tr>)}</tbody>
+        </table>
+      </section>}
       {ifaces.map((iface) => (
         <section key={iface.idShort}>
           <h3>Interface: {iface.protocol}</h3>
@@ -224,7 +237,7 @@ function Rendered({
                       <td><code>{dp.name}</code></td>
                       <td>{dp.type || "—"}</td>
                       <td>{dp.unit || "—"}</td>
-                      <td className="muted">{addr || "—"}</td>
+                      <td className="muted">{addr || "—"}{dp.path && ` ${dp.path}`}</td>
                       <td>{m && m.value !== null ? `${m.value}${m.unit ? " " + m.unit : ""}` : "—"}</td>
                     </tr>
                   );

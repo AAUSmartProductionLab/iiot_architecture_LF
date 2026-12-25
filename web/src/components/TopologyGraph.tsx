@@ -16,6 +16,12 @@ function southbound(protocol: string | null, conn: Record<string, unknown> = {})
       return s("host") ? `${s("host")} (rack ${s("rack") || "0"}/slot ${s("slot") || "1"})` : "—";
     case "opcua":
       return s("endpoint_url") || "—";
+    case "ads":
+      return s("host") ? `${s("ams_net_id") || `${s("host")}.1.1`}:${s("ams_port") || "851"}` : "—";
+    case "http":
+      return s("base_url") || "—";
+    case "mqtt":
+      return s("host") ? `mqtt://${s("host")}:${s("port") || "1883"}` : "—";
     case "usb":
       return s("vendor_id") || s("product_id") ? `${s("vendor_id")}:${s("product_id")}` : "—";
     default: {
