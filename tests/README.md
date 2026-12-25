@@ -13,12 +13,17 @@ OPC UA browsing and the history API. Evaluation tests check the data verifier.
 
 Integration tests start local simulators and exercise the real adapters. Install
 `mosquitto` on PATH for MQTT checks. S7 needs port 102 available; dependent tests
-skip when prerequisites are missing. Override `OPCUA_PORT` and `MODBUS_PORT` if the
+skip when prerequisites are missing. ADS, HTTP and MQTT devices are simulated in the tests. Override `OPCUA_PORT` and `MODBUS_PORT` if the
 default ports are occupied.
 
 Database history tests require `HISTORY_TEST_DSN` pointing to a disposable PostgreSQL
 or TimescaleDB database. They create and remove a unique schema; without that
 variable, they skip. Run them with `python -m pytest tests/integration/test_history_store.py -q`.
+
+The live-values test needs `BASYX_TEST_URL` pointing to a disposable BaSyx AAS environment;
+see `tests/integration/test_live_values_live.py`.
+
+The dashboard's mapping logic is tested with `npm test` in `web/`.
 
 ## Simulators and data verification
 

@@ -1,12 +1,13 @@
 # IIoT architecture
 
-Connect OPC UA, Modbus TCP and S7 devices through edge gateways, publish readings
-over MQTT, and store them in TimescaleDB. A React dashboard handles provisioning,
+Connect OPC UA, Modbus TCP, Siemens S7, Beckhoff ADS, HTTP/REST and MQTT devices through
+edge gateways, publish readings over MQTT, and store them in TimescaleDB. A React dashboard handles provisioning,
 OPC UA tag browsing, device status, AAS inspection and logs.
 
 The orchestrator generates Asset Administration Shells in Eclipse BaSyx from the
 connector configuration. Each device AAS describes its source interface, live MQTT
-topics and historical-data API. Measurements stay in the database.
+topics and historical-data API. Measurements stay in the database, and can also be written into the AAS for
+clients that only read submodels.
 
 ```text
 Device -> adapter -> gateway MQTT -> server MQTT -> ingestor -> TimescaleDB
@@ -43,10 +44,13 @@ Open `http://SERVER_IP:5173`, substituting the actual address:
 1. Select the discovered gateway, or use **Register manually**.
 2. Configure its MQTT bridge to the server.
 3. Add a connector and its datapoints. OPC UA supports **Browse tags**.
+   A device can also be read from a file: its AAS, a Thing Description, a TIA Portal
+   export or a CSV.
 4. Check **Devices** for connection status and readings; open **AAS** for data
    access descriptions and **Logs** for troubleshooting.
 
-Browsing currently uses anonymous OPC UA without transport security. The management
+Browsing currently uses anonymous OPC UA without transport security, and HTTP and MQTT
+devices that need a login are not supported. The management
 and history APIs have no built-in authentication; use a trusted test network or
 provide access control at deployment.
 
@@ -99,8 +103,9 @@ directory. Omit the host override for bridge networking. Data volumes are preser
 - [Festo simulator and Node-RED reference](tests/simulators/FESTO.md)
 - [Automated tests](tests/README.md) and [data verification](tests/evaluation/README.md)
 - [External history client example](examples/read_device_history.py)
-- [AID protocol bindings, the S7 extension and provisioning from an AID](docs/aid-bindings.md)
+- [AID protocol bindings, the S7 and ADS extensions, and importing devices](docs/aid-bindings.md)
 - [Protocol Interface Mapping Configuration: the gateway's mapping (scaling, units, casts, payload) as an AIMC 2.0 profile](docs/interface-mapping.md)
+- [Live values in the AAS with an AIMC](docs/live-values.md)
 
 Device AASs expose history links under **Historical data**. Open a link to read
 the last hour of stored readings, or use the example client with a device AAS ID.

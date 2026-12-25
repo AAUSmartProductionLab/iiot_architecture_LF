@@ -1,7 +1,7 @@
 # Protocol Interface Mapping Configuration (PIMC)
 
 The AID ([aid-bindings.md](aid-bindings.md)) describes the two ends of a device's data
-path: the **source interface** the gateway reads (S7, Modbus TCP, OPC UA) and the
+path: the **source interface** the gateway reads (Modbus TCP, OPC UA, S7, ADS, HTTP, MQTT) and the
 **MQTT interface** it publishes on. What the gateway does in between, which source
 value becomes which topic, with what scaling, unit, type and payload, was so far
 only in the gateway's code. The PIMC submodel describes it in the AAS:
@@ -25,8 +25,8 @@ submodel elements of an AAS. Writing to an asset interface is listed there as an
 upcoming use case, because AID 1.1 describes reading only.
 
 Source interfaces use the AID bindings in [aid-bindings.md](aid-bindings.md): IDTA's
-for Modbus TCP and OPC UA, and for S7 this project's AAS-native binding, whose terms,
-base URI and address syntax are aligned with the W3C WoT S7Comm Editor's Draft. The
+for Modbus TCP, OPC UA, HTTP and MQTT, and for S7 and ADS this project's AAS-native
+bindings, whose terms, base URI and address syntax are aligned with the W3C WoT drafts. The
 mapping only references the AID's properties, so it does not depend on the binding.
 
 The PIMC is an AIMC 2.0 profile for the gateway case, where the sink is itself an
@@ -73,9 +73,16 @@ Submodel ProtocolInterfaceMappingConfiguration     semanticId PIMC:Submodel, sup
                ├─ Offset      double 0..1
                ├─ SourceUnit  string 0..1
                ├─ SinkUnit    string 0..1
+               ├─ Min         double 0..1   valid range, in the sink's unit
+               ├─ Max         double 0..1
+               ├─ OutOfRange  string 0..1   drop (default) | clamp
+               ├─ Window      double 0..1   seconds
+               ├─ Aggregate   string 0..1   mean | min | max | sum | count | last
                ├─ Round       int 0..1      decimal places
+               ├─ ValueMap    SML 0..1      of SMC entries: SourceValue (string), SinkValue
                ├─ Cast        string 0..1   number | integer | boolean | string
-               └─ Deadband    double 0..1   absolute, for report-by-exception
+               ├─ Deadband    double 0..1   absolute, for report-by-exception
+               └─ Heartbeat   double 0..1   seconds
 ```
 
 Elements of SubmodelElementLists have no idShort (AASd-120). References are
@@ -94,13 +101,27 @@ For each MappingConfiguration the gateway keeps the latest value of every source
    several MappingConfigurations.
 3. **ValueTransform**, per sink, in this order:
    `Scale` and `Offset` (`v * Scale + Offset`, e.g. raw counts to engineering units),
-   unit conversion `SourceUnit -> SinkUnit`, `Round`, `Cast`.
+   unit conversion `SourceUnit -> SinkUnit`, valid range, aggregation, `Round`,
+   `ValueMap`, `Cast`.
    Unit conversion is linear and limited to known symbols of the same dimension
    (temperature, length, mass, time, pressure, force, torque, energy, power, voltage,
    current, frequency/rpm, velocity, volume, flow, angle, ratio); an unknown symbol or
    a dimension mismatch is rejected when the connector is validated, not at runtime.
-4. **Deadband.** A sink is published only when its value changed, and for numbers
-   only when it changed by at least `Deadband`.
+   - *Valid range.* A value below `Min` or above `Max` is not published, or is limited
+     to the range with `OutOfRange` = `clamp`. A sensor's fault code thus does not end up
+     as a reading.
+   - *Aggregation.* With `Window` and `Aggregate` (always together), one value is published
+     per window instead of every sample. A window starts at its first sample and is
+     published, with the time of its last sample, when the first sample after it arrives.
+   - *Value map.* Codes become names, for example `0` = `idle`, `1` = `running`.
+     `SourceValue` is `true`, `false`, or the number without superfluous decimals; `*`
+     stands for every other value. Without `*`, an unknown code is logged as
+     `MAPPING_ERROR` and not published.
+4. **Deadband and heartbeat.** A sink is published only when its value changed, and for
+   numbers only when it changed by at least `Deadband`. With `Heartbeat`, an unchanged
+   value is published again once that much time has passed, so a silent topic means a
+   fault. It is checked when a sample arrives, so it cannot be shorter than the polling
+   interval.
 5. **Payload.** `value-ts` publishes `{"value": v, "ts": <unix seconds>}`, the object
    schema of the AID MQTT interface. `value` publishes the bare JSON value.
 
@@ -117,7 +138,7 @@ skips that evaluation; the adapter keeps running.
 | Gateway agent | connector `mappings` | validates them (units, Lua, references, topics) before starting an adapter |
 | Adapter (`connector_components/mapping.py`) | connector `mappings` | runs sources -> Lua -> ValueTransform -> payload |
 | Ingestor (`mapping_parser.py`) | PIMC events from BaSyx | stores lineage per topic in `topic_map.lineage`: source properties, transform, Lua yes/no, payload |
-| Dashboard (Add connector, step "Mapping"; device card, "Mapping") | connector `mappings` | creates and edits mappings: per datapoint a published name, unit (converted from the datapoint's), scale, offset, round, type, deadband and payload; computed values from several datapoints as a Lua expression. Saving re-provisions the device |
+| Dashboard (Add connector, step "Mapping"; device card, "Mapping") | connector `mappings` | creates and edits mappings: per datapoint a published name, unit (converted from the datapoint's), scale, offset, round, type, deadband and payload, and under "Valid range, averaging, value names, meaning" the other steps and a semantic ID; computed values from several datapoints as a Lua expression. Saving re-provisions the device |
 | Dashboard (AAS Explorer) | PIMC | shows the "Interface mapping" table |
 
 A sink's name is the `key` of the MQTT property it references when that property is
@@ -134,10 +155,15 @@ regenerates the device AID, so its MQTT interface matches what the gateway publi
     "id": "torque",
     "sources": {"torque": "torque_raw"},
     "sinks": [{"sink_id": "torque", "name": "torque", "local_topic": "devices/cell/torque", "unit": "Nm",
-               "transform": {"scale": 0.01, "round": 2, "deadband": 0.05}}]
+               "semantic_id": "", "transform": {"scale": 0.01, "round": 2, "deadband": 0.05}}]
   }]
 }
 ```
+
+The other transform fields are `min`, `max`, `out_of_range`, `window`, `aggregate`,
+`heartbeat` and `value_map` (`{"0": "idle", "1": "running", "*": "unknown"}`). The range and
+the map's values are also written to the AID (`min_max`, `enum`), and `semantic_id` as
+`valueSemantics`.
 
 `POST /api/provision` accepts this as is, and the dashboard sends it. A computed
 value from the dashboard becomes
@@ -174,7 +200,8 @@ end
 ## Limits
 
 - One source interface per device (as the gateway runs one adapter per device).
-- Sinks are MQTT; writing to the source interface (setpoints) is not covered, in line
+- Sinks are MQTT. Values are written into submodels by a separate mapping, see
+  [live-values.md](live-values.md). Writing to the source interface (setpoints) is not covered, in line
   with AID 1.x.
 - Units are plain symbols, as AID 1.x `unit` is free text; there is no UCUM parser.
 - Lua needs the `lupa` package on the gateway (in both requirement files).
