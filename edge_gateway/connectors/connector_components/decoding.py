@@ -1,4 +1,4 @@
-"""Pure raw-bytes -> value decoding for the polled protocols (no I/O).
+"""Pure raw-bytes / payload -> value decoding, one section per protocol (no I/O).
 
 Kept separate from the clients so it can be unit-tested without a PLC.
 
@@ -6,10 +6,15 @@ Kept separate from the clients so it can be unit-tested without a PLC.
 * Modbus: big-endian 16-bit registers; multi-register types are combined
   most-significant word first unless word_order="little" (a common vendor
   variant, e.g. many energy meters).
+* ADS: little-endian IEC 61131-3 types (TwinCAT).
+* HTTP and MQTT: a JSON (or plain text) payload, a JSON Pointer that selects the
+  value in it, and a cast to the datapoint's datatype.
 """
 
 from __future__ import annotations
 
+import json
+import math
 import struct
 
 # No protocol libraries at module level: config_model imports this module for
@@ -144,3 +149,129 @@ def modbus_decode(registers: list[int], datatype: str, word_order: str = "big"):
         raise ValueError(f"word_order must be 'big' or 'little', got {word_order!r}")
     value = struct.unpack(fmt, struct.pack(f">{count}H", *(w & 0xFFFF for w in words)))[0]
     return _float32(value) if dt == "float32" else value
+
+
+# ---------------------------------------------------------------------------
+# Beckhoff ADS
+# ---------------------------------------------------------------------------
+
+# IEC 61131-3 type -> struct format (TwinCAT transfers values little-endian).
+ADS_TYPES = {
+    "bool": "<?", "byte": "<B", "usint": "<B", "sint": "<b", "word": "<H", "uint": "<H", "int": "<h",
+    "dword": "<I", "udint": "<I", "dint": "<i", "lword": "<Q", "ulint": "<Q", "lint": "<q",
+    "real": "<f", "lreal": "<d",
+}
+ADS_STRINGS = {"string": 1, "wstring": 2}  # bytes per character
+ADS_ALIASES = {"float32": "real", "float64": "lreal", "int8": "sint", "uint8": "usint", "int16": "int",
+               "uint16": "uint", "int32": "dint", "uint32": "udint", "int64": "lint", "uint64": "ulint"}
+
+
+def ads_canonical(datatype: str) -> str:
+    key = (datatype or "").strip().lower()
+    key = ADS_ALIASES.get(key, key)
+    if key not in ADS_TYPES and key not in ADS_STRINGS:
+        raise ValueError(f"unsupported ADS datatype {datatype!r}; use one of {sorted([*ADS_TYPES, *ADS_STRINGS])}")
+    return key
+
+
+def ads_read_size(datatype: str, length: int = 80) -> int:
+    """Bytes to read. `length` is the declared length of a STRING/WSTRING (default 80)."""
+    dt = ads_canonical(datatype)
+    if dt in ADS_STRINGS:
+        return (length + 1) * ADS_STRINGS[dt]
+    return struct.calcsize(ADS_TYPES[dt])
+
+
+def ads_decode(raw: bytes, datatype: str):
+    dt = ads_canonical(datatype)
+    if dt == "string":
+        return bytes(raw).split(b"\0", 1)[0].decode("cp1252", "replace")
+    if dt == "wstring":
+        return bytes(raw).decode("utf-16-le", "replace").split("\0", 1)[0]
+    value = struct.unpack(ADS_TYPES[dt], bytes(raw))[0]
+    return _float32(value) if dt == "real" else value
+
+
+# ---------------------------------------------------------------------------
+# JSON payloads (HTTP, MQTT)
+# ---------------------------------------------------------------------------
+
+JSON_TYPES = {
+    "float32": "number", "float64": "number", "number": "number",
+    "int8": "integer", "int16": "integer", "int32": "integer", "int64": "integer",
+    "uint8": "integer", "uint16": "integer", "uint32": "integer", "uint64": "integer", "integer": "integer",
+    "bool": "boolean", "boolean": "boolean", "string": "string",
+}
+
+
+def json_datatype(datatype: str) -> str:
+    kind = JSON_TYPES.get((datatype or "").strip().lower())
+    if kind is None:
+        raise ValueError(f"unsupported datatype {datatype!r} for a JSON payload; use one of {sorted(JSON_TYPES)}")
+    return kind
+
+
+def parse_pointer(pointer: str) -> list[str]:
+    """JSON Pointer (RFC 6901) -> reference tokens. "" selects the whole payload."""
+    if not pointer:
+        return []
+    if not pointer.startswith("/"):
+        raise ValueError(f"value path must be a JSON Pointer such as /data/temperature, got {pointer!r}")
+    return [t.replace("~1", "/").replace("~0", "~") for t in pointer[1:].split("/")]
+
+
+def json_select(document, tokens: list[str]):
+    """The value a JSON Pointer's tokens select. Raises LookupError when it is not there."""
+    node = document
+    for i, token in enumerate(tokens):
+        if isinstance(node, dict) and token in node:
+            node = node[token]
+        elif isinstance(node, list) and token.isdigit() and int(token) < len(node):
+            node = node[int(token)]
+        else:
+            raise LookupError(f"payload has no value at /{'/'.join(tokens[:i + 1])}")
+    return node
+
+
+def json_cast(value, datatype: str):
+    """Selected value -> the datapoint's datatype. Numbers sent as text are accepted."""
+    kind = json_datatype(datatype)
+    if value is None:
+        raise ValueError("value is null")
+    if kind == "string":
+        return value if isinstance(value, str) else json.dumps(value)
+    if isinstance(value, (dict, list)):
+        raise ValueError(f"the value path selects {'an object' if isinstance(value, dict) else 'an array'}, not a value")
+    if kind == "boolean":
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in ("true", "on", "1", "yes"):
+                return True
+            if text in ("false", "off", "0", "no"):
+                return False
+            raise ValueError(f"{value!r} is not a boolean")
+        return bool(value)
+    if kind == "integer" and isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            pass  # "12.0": handled as a number below
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{value!r} is not a finite number")
+    if kind == "integer":
+        if isinstance(value, int):
+            return int(value)
+        if not number.is_integer():
+            raise ValueError(f"{value!r} is not an integer; use a number datatype")
+        return int(number)
+    return number
+
+
+def parse_payload(raw: bytes | str):
+    """JSON document, or the text itself for devices that publish plain text such as ON."""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else raw
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text.strip()

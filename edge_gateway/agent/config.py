@@ -30,7 +30,7 @@ UNS_PREFIX = os.getenv("UNS_PREFIX", "uns/enterprise/site/area/line")
 # The gateway is protocol-agnostic: the protocol is chosen per connector at
 # provisioning time, not constrained here (and never advertised over mDNS).
 # This list is informational only.
-SUPPORTED_ADAPTERS = ["modbus-tcp", "opcua", "s7"]
+SUPPORTED_ADAPTERS = ["modbus-tcp", "opcua", "s7", "ads", "http", "mqtt"]
 
 # --- protocol adapter containers (managed by the agent via the Docker socket) ---
 # When enabled, provisioning a connector launches one adapter container per device.

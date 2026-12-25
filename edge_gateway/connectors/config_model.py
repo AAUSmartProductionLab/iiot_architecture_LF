@@ -18,12 +18,16 @@ they are transformed on the way. Without it every datapoint is published as read
 
 from __future__ import annotations
 
+import re
 from typing import Annotated, Literal, Union
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
-from .connector_components.decoding import modbus_register_count, s7_read_size
-from .connector_components.mapping import CASTS, PAYLOADS, TransformError, compile_transform, lua_function
+from .connector_components.decoding import (
+    ads_canonical, json_datatype, modbus_register_count, parse_pointer, s7_read_size,
+)
+from .connector_components.mapping import AGGREGATES, CASTS, OUT_OF_RANGE, PAYLOADS, TransformError, compile_transform, lua_function
 
 
 # --- shared ------------------------------------------------------------------
@@ -39,6 +43,9 @@ class DataPoint(BaseModel):
     datatype: str = "float32"
     unit: str = ""
     local_topic: str = ""
+    # What the value means: an ECLASS/IEC CDD IRDI or an IRI. Documentation in the AAS
+    # (AID valueSemantics); the adapter does not use it.
+    semantic_id: str = ""
 
 
 # --- Modbus TCP --------------------------------------------------------------
@@ -121,10 +128,127 @@ class S7DataPoint(DataPoint):
         return self
 
 
+# --- Beckhoff ADS (TwinCAT) ----------------------------------------------------
+_AMS_NET_ID = re.compile(r"^\d{1,3}(\.\d{1,3}){5}$")
+_IPV4 = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
+
+
+class AdsConnection(BaseModel):
+    host: str = Field(min_length=1)
+    ams_net_id: str = ""  # of the PLC; empty = <host>.1.1
+    ams_port: int = Field(default=851, ge=1, le=65535)  # 851 = first TwinCAT 3 runtime, 801 = TwinCAT 2
+    local_ams_net_id: str = ""  # of this gateway; empty = <gateway IP>.1.1
+
+    @model_validator(mode="after")
+    def _check(self):
+        for name in ("ams_net_id", "local_ams_net_id"):
+            value = getattr(self, name)
+            if value and not (_AMS_NET_ID.match(value) and all(int(x) <= 255 for x in value.split("."))):
+                raise ValueError(f"{name} must be six numbers such as 192.168.0.10.1.1")
+        if not self.ams_net_id and not _IPV4.match(self.host):
+            raise ValueError("ams_net_id is required when host is a name")
+        return self
+
+
+class AdsAddress(BaseModel):
+    symbol: str = ""  # PLC variable, e.g. MAIN.fTemperature or GVL.aValues[3]
+    # Alternative to the symbol, for the process image and devices without symbols.
+    index_group: int | None = Field(default=None, ge=0)
+    index_offset: int | None = Field(default=None, ge=0)
+    length: int = Field(default=80, ge=1, le=65535)  # declared length of STRING/WSTRING
+
+    @model_validator(mode="after")
+    def _check(self):
+        by_index = self.index_group is not None and self.index_offset is not None
+        if bool(self.symbol) == by_index or (self.index_group is None) != (self.index_offset is None):
+            raise ValueError("give either a symbol or both index_group and index_offset")
+        return self
+
+
+class AdsDataPoint(DataPoint):
+    datatype: str = "real"
+    address: AdsAddress
+
+    @field_validator("datatype")
+    @classmethod
+    def _check_datatype(cls, value):
+        ads_canonical(value)
+        return value
+
+
+# --- payload protocols (HTTP, MQTT): a JSON document and a pointer into it -------
+class _PayloadDataPoint(DataPoint):
+    datatype: str = "float64"
+
+    @field_validator("datatype")
+    @classmethod
+    def _check_datatype(cls, value):
+        json_datatype(value)
+        return value
+
+
+class _PayloadAddress(BaseModel):
+    value_path: str = ""  # JSON Pointer (RFC 6901), e.g. /data/temperature; "" = whole payload
+
+    @field_validator("value_path")
+    @classmethod
+    def _check_pointer(cls, value):
+        parse_pointer(value)
+        return value
+
+
+class HttpConnection(BaseModel):
+    base_url: str
+    verify_tls: bool = True  # false only for devices with a self-signed certificate
+
+    @field_validator("base_url")
+    @classmethod
+    def _check_url(cls, value):
+        url = urlsplit(value)
+        if url.scheme not in ("http", "https") or not url.hostname:
+            raise ValueError("base_url must be http://host[:port][/path] or https://...")
+        if url.username or url.password:
+            # Connector settings are readable through the manifest and the AAS.
+            raise ValueError("base_url must not contain credentials")
+        if url.query or url.fragment:
+            raise ValueError("put the query in the datapoint's path, not in base_url")
+        return value
+
+
+class HttpAddress(_PayloadAddress):
+    path: str = ""  # relative to base_url
+
+
+class HttpDataPoint(_PayloadDataPoint):
+    address: HttpAddress
+
+
+class MqttSourceConnection(BaseModel):
+    host: str = Field(min_length=1)
+    port: int = Field(default=1883, ge=1, le=65535)
+
+
+class MqttSourceAddress(_PayloadAddress):
+    topic: str = Field(min_length=1)
+    qos: Literal[0, 1, 2] = 0
+
+    @field_validator("topic")
+    @classmethod
+    def _check_topic(cls, value):
+        if "+" in value or "#" in value:
+            raise ValueError("a datapoint reads one topic: wildcards (+, #) are not allowed")
+        return value
+
+
+class MqttSourceDataPoint(_PayloadDataPoint):
+    address: MqttSourceAddress
+
+
 # --- interface mapping (compiled from the PIMC submodel) ----------------------
 class Transform(BaseModel):
     """Declarative value transform of one sink, applied in this order:
-    scale/offset, unit conversion source_unit -> sink_unit, round, cast, deadband."""
+    scale/offset, unit conversion source_unit -> sink_unit, valid range, aggregation,
+    round, value map, cast, then deadband/heartbeat."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -132,9 +256,20 @@ class Transform(BaseModel):
     offset: float | None = None
     source_unit: str | None = None
     sink_unit: str | None = None
+    # Valid range in the sink's unit; values outside are dropped or limited to it.
+    min: float | None = None
+    max: float | None = None
+    out_of_range: Literal[OUT_OF_RANGE] | None = None  # default: drop
+    # One value per window of this many seconds instead of every sample.
+    window: float | None = Field(default=None, gt=0)
+    aggregate: Literal[AGGREGATES] | None = None
     round: int | None = Field(default=None, ge=0, le=12)
+    # Code -> meaning, e.g. {"0": "idle", "1": "running", "*": "unknown"}; "*" = any other.
+    value_map: dict[str, bool | int | float | str] | None = None
     cast: Literal[CASTS] | None = None  # WoT type of the published value
     deadband: float | None = Field(default=None, ge=0)  # absolute; report-by-exception
+    # Publish an unchanged value again after this many seconds, so silence means a fault.
+    heartbeat: float | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def _check(self):
@@ -151,6 +286,7 @@ class MappingSink(BaseModel):
     local_topic: str = Field(min_length=1)
     unit: str = ""
     payload: Literal[PAYLOADS] = "value-ts"
+    semantic_id: str = ""  # as DataPoint.semantic_id, for the published value
     transform: Transform | None = None
 
 
@@ -225,8 +361,37 @@ class S7Connector(_BaseConnector):
     datapoints: list[S7DataPoint] = Field(default_factory=list)
 
 
+class AdsConnector(_BaseConnector):
+    protocol: Literal["ads"]
+    connection: AdsConnection
+    datapoints: list[AdsDataPoint] = Field(default_factory=list)
+
+
+class HttpConnector(_BaseConnector):
+    protocol: Literal["http"]
+    connection: HttpConnection
+    datapoints: list[HttpDataPoint] = Field(default_factory=list)
+
+
+class MqttSourceConnector(_BaseConnector):
+    protocol: Literal["mqtt"]
+    connection: MqttSourceConnection
+    datapoints: list[MqttSourceDataPoint] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_loop(self):
+        """Reading a topic this adapter publishes on would feed its own output back."""
+        published = {dp.local_topic for dp in self.datapoints} if not self.mappings else \
+            {s.local_topic for m in self.mappings for s in m.sinks}
+        looped = sorted({dp.address.topic for dp in self.datapoints} & published)
+        if looped:
+            raise ValueError(f"source topics {looped} are also published by this connector; "
+                             "use another local topic")
+        return self
+
+
 ConnectorConfig = Annotated[
-    Union[ModbusConnector, OpcUaConnector, S7Connector],
+    Union[ModbusConnector, OpcUaConnector, S7Connector, AdsConnector, HttpConnector, MqttSourceConnector],
     Field(discriminator="protocol"),
 ]
 

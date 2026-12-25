@@ -1,167 +1,128 @@
 """
-This module implements an ADS client class.
+A Beckhoff ADS client (pyads) with a polling subscribe().
+
+The PLC only answers AMS Net IDs it has a route for: add a route to this gateway in
+TwinCAT (SYSTEM > Routes) with the gateway's IP address and local AMS Net ID.
 """
 
-import pyads
+import asyncio
+import ctypes
 import logging
-from .models import ADSClientConfig, ADSReadRequest
+import socket
+
+import pyads
+
+from .decoding import ads_decode, ads_read_size
+from .models import ADSClientConfig
 
 logger = logging.getLogger(__name__)
 
+# ADS errors that mean "the connection is gone" rather than "this variable is wrong":
+# target port/machine not found, port not connected/disabled, timeout, port closed.
+_LINK_ERRORS = {6, 7, 18, 19, 1861, 1864, 1792 + 0x48}
+# Handles are invalid after a PLC download or online change: get new ones and retry.
+_STALE_HANDLE = {1795, 1809}
+
+
+def _own_ip(target: str) -> str:
+    """The local address used to reach the PLC (no packet is sent)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect((target, 48898))
+        return s.getsockname()[0]
+
+
 class ADSClient:
+    """Datapoints carry dp['address'] = {symbol} or {index_group, index_offset}, plus
+    length for STRING/WSTRING; dp['datatype'] is the IEC 61131-3 type."""
 
-    #------------------------------
-    # Instantiation
-    #------------------------------
-    def __init__(self, config : ADSClientConfig):
-        # Local Connection Attributes
-        self.local_ip = config.local_ip
-        self.local_netid = config.local_netid
+    def __init__(self, config: ADSClientConfig):
+        self.config = config
+        self.connection: pyads.Connection | None = None
+        self._handles: dict[str, int] = {}
 
-        # If on linux, instantiate local address
-        if not pyads.utils.platform_is_windows():
-            pyads.open_port()
-            pyads.set_local_address(self.local_netid)
-            pyads.close_port()
-
-        # Target Connection Attributes
-        self.target_ip = config.target_ip
-        self.target_netid = config.target_netid
-        self.target_port = config.target_port
-        self.target_routename = config.target_routename
-        self.target_route_registered = False
-
-        # Authentication Attributes
-        self.username = config.username
-        self.password = config.password
-
-        # Type mapping dictionary
-        self.ADS_DATA_TYPES = {
-            "BOOL": pyads.PLCTYPE_BOOL,
-            "DINT": pyads.PLCTYPE_DINT,
-            "INT": pyads.PLCTYPE_INT,
-            "LREAL": pyads.PLCTYPE_LREAL,
-            "REAL": pyads.PLCTYPE_REAL,
-            "SHORT": pyads.PLCTYPE_SHORT,
-            "SINT": pyads.PLCTYPE_SINT,
-            "UDINT": pyads.PLCTYPE_UDINT,
-            "UINT": pyads.PLCTYPE_UINT,
-            "USHORT": pyads.PLCTYPE_USHORT,
-            "USINT": pyads.PLCTYPE_USINT,
-            "STRING": pyads.PLCTYPE_STRING,
-            "WSTRING": pyads.PLCTYPE_WSTRING,
-            }
-        
-        # Instantiate Connection
-        self.connection = pyads.Connection(
-            ams_net_id = self.target_netid,
-            ams_net_port = self.target_port,
-            ip_address = self.target_ip
-        )
-    #------------------------------
+    # ----------------------------
     # Connection / Disconnection
-    #------------------------------
+    # ----------------------------
 
-    def connect(self):
-        # Register route if route not yet registered
-        if not self.target_route_registered:
-            self.target_route_registered = self.register_route()
-        # Check if connection is open
-        if not self.connection.is_open:
-            try:
-                # Open connection
-                self.connection.open()
-                logger.info(
-                    f"Connected to {self.target_netid}"
-                    )
-            except Exception as e:
-                raise RuntimeError(
-                    f"Failed to connect to {self.target_netid} at {self.target_ip}"
-                    ) from e
-
-    def disconnect(self):
-        # Check if connection is open
-        if self.connection.is_open:
-            try:
-                # Close connection
-                self.connection.close()
-                logger.info(
-                    f"Successfully disconnected from {self.target_netid} at {self.target_ip}"
-                    )
-            except Exception as e:
-                raise RuntimeError(
-                    f"Failed to disconnect from {self.target_netid} at {self.target_ip}"
-                    ) from e
-        
-
-    def register_route(self):
-        # Check if route exists - this appears not to be 
-        # implemented in pyads
-
-        # Local route registration seems to be handled 
-        # by ads.Connection() instantiation
-
-        # Register route at PLC
+    def _open(self):
+        c = self.config
+        if not pyads.utils.platform_is_windows():
+            local = c.local_ams_net_id or f"{_own_ip(c.host)}.1.1"
+            pyads.open_port()
+            pyads.set_local_address(local)
+            pyads.close_port()
+        self._handles.clear()
+        # pyads resolves host names only when the Net ID is given; address by IP.
+        self.connection = pyads.Connection(c.target_net_id, c.ams_port, socket.gethostbyname(c.host))
+        self.connection.open()
+        self.connection.set_timeout(c.timeout * 1000)
         try:
-            pyads.ads.add_route_to_plc(
-                sending_net_id = self.local_netid,
-                adding_host_name = self.local_ip,
-                ip_address = self.target_ip,
-                username = self.username if self.username else None,
-                password = self.password if self.password else None,
-                route_name = self.target_routename,
-                added_net_id = self.target_netid if self.target_netid else None
-                )
-            logger.info(f"Successfully registered AMS route to {self.target_netid} at {self.target_ip}")
-            return True
-        except Exception as e:
-            logger.error(f"AMS route registration failed: {e}")
-            raise
+            # open() does not talk to the PLC; a state read shows that the route works.
+            self.connection.read_state()
+        except pyads.ADSError as e:
+            self._close()
+            raise ConnectionError(
+                f"no ADS answer from {c.target_net_id}:{c.ams_port} at {c.host} "
+                f"(is there a route to this gateway in the PLC?): {e}") from e
 
-    #------------------------------
+    def _close(self):
+        connection, self.connection = self.connection, None
+        self._handles.clear()
+        if connection is not None:
+            try:
+                connection.close()
+            except pyads.ADSError as e:
+                logger.warning(f"Closing the ADS connection failed: {e}")
+
+    async def connect(self):
+        await asyncio.to_thread(self._open)
+        logger.info(f"Connected to ADS {self.config.target_net_id}:{self.config.ams_port}")
+
+    async def disconnect(self):
+        await asyncio.to_thread(self._close)
+
+    # ----------------------------
     # Read
-    #------------------------------
-    def read(self, request: ADSReadRequest):
+    # ----------------------------
+
+    def _read_raw(self, address: dict, size: int) -> bytes:
+        buffer = ctypes.c_ubyte * size
+        symbol = address.get("symbol")
+        if not symbol:
+            return bytes(self.connection.read(address["index_group"], address["index_offset"], buffer))
+        if symbol not in self._handles:
+            self._handles[symbol] = self.connection.get_handle(symbol)
+        return bytes(self.connection.read_by_name("", buffer, handle=self._handles[symbol]))
+
+    def read_datapoint(self, dp: dict):
+        """Read and decode one datapoint (blocking)."""
+        if self.connection is None:
+            raise ConnectionError("Not connected to the ADS device")
+        address = dp.get("address") or {}
+        size = ads_read_size(dp["datatype"], address.get("length") or 80)
         try:
-            # Check that connection is open, if not raise error
-            if not self.connection.is_open:
-                raise RuntimeError("ADS connection is not open.")
-            # Read based on read type
-            if request.ads_readtype == "by name":
-                # Check that a name is given
-                if request.dataname is None:
-                    raise ValueError(
-                        f"'dataname' must be specified for 'by name' reads."
-                    )
-                # Read by handle
-                res = self.connection.read_by_name(
-                    data_name= request.dataname,
-                    plc_datatype= self.ADS_DATA_TYPES[request.datatype]
-                    )
+            raw = self._read_raw(address, size)
+        except pyads.ADSError as e:
+            if e.err_code not in _STALE_HANDLE or address.get("symbol") not in self._handles:
+                raise
+            self._handles.pop(address["symbol"])
+            raw = self._read_raw(address, size)
+        return ads_decode(raw, dp["datatype"])
 
-            elif request.ads_readtype == "list by name":
-                if not request.datanames:
-                    raise ValueError(
-                        f"'datanames' must be specified for 'list by name' reads."
-                    )
-                # Read list by handle
-                res = self.connection.read_list_by_name(
-                    data_names= request.datanames
-                    )
+    # ----------------------------
+    # Subscribe (poll loop)
+    # ----------------------------
 
-            elif request.ads_readtype == "by index":
-                # Read by index
-                res = self.connection.read(
-                    index_group= request.index_group,
-                    index_offset= request.index_offset,
-                    plc_datatype= self.ADS_DATA_TYPES[request.datatype]
-                    )
-            else:
-                raise ValueError(
-                    f"Unsupported ADS read type: {request.ads_readtype}"
-                    )
-            return res
-        
-        except Exception as e:
-            logger.error(f"Failed to read: {e}")
-            raise
+    async def subscribe(self, datapoints, on_value, interval=2.0):
+        """Read every datapoint once per `interval` seconds and hand each value to
+        on_value(dp, value). A lost connection is raised so the Connector reconnects;
+        any other read error is logged and the datapoint is tried again next time."""
+        while True:
+            for dp in datapoints:
+                try:
+                    on_value(dp, await asyncio.to_thread(self.read_datapoint, dp))
+                except pyads.ADSError as e:
+                    if e.err_code in _LINK_ERRORS:
+                        raise ConnectionError(f"ADS connection lost: {e}") from e
+                    logger.error(f"ADS read failed for {dp.get('name')}: {e}")
+            await asyncio.sleep(interval)

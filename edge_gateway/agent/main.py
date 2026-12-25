@@ -94,13 +94,15 @@ async def configure(req: ConfigureReq):
 
 class ConnectorReq(BaseModel):
     device_id: str | None = None
-    protocol: str  # e.g. modbus-tcp, opcua, s7, usb — gateway is protocol-agnostic
+    protocol: str  # modbus-tcp, opcua, s7, ads, http or mqtt (config_model validates it)
     connection: dict = {}  # protocol connection params (host/port, endpoint_url, …)
     # Polling interval in seconds: every datapoint is read once per interval.
     interval: float = Field(default=2.0, ge=0.05)
     datapoints: list = []  # each: {name, datatype, unit, local_topic, address:{…}}
     # Compiled interface mapping (PIMC): sources -> transform -> sinks; empty = identity.
     mappings: list = []
+    # The server also writes the published values into the device AAS (nothing to do here).
+    live_values: bool = False
     # Optional real-world device identity (flows into the device Digital Nameplate).
     manufacturer: str | None = None
     model: str | None = None
@@ -140,6 +142,7 @@ async def add_connector(req: ConnectorReq):
         "interval": req.interval,
         "datapoints": req.datapoints,
         "mappings": req.mappings,
+        "live_values": req.live_values,
         "manufacturer": req.manufacturer,
         "model": req.model,
         "serial_number": req.serial_number,

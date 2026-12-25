@@ -2,9 +2,9 @@
 MQTT publisher, then stream each datapoint's value to its local topic.
 
 The per-protocol reading lives in the connector_components clients (Modbus, S7,
-OPC UA); this module is just the wiring. Each client exposes an async
+OPC UA, ADS, HTTP, MQTT); this module is just the wiring. Each client exposes an async
 `subscribe(datapoints, on_value, interval)` that polls its own `read` under the
-hood and calls `on_value(dp, value)` for every sample — here that publishes to
+hood (or, for MQTT, listens) and calls `on_value(dp, value)` for every sample — here that publishes to
 the gateway's local MQTT broker on the datapoint's local topic; the Mosquitto
 bridge forwards it to the edge server (UNS).
 
@@ -17,7 +17,9 @@ import logging
 import time
 
 from .config_model import ConnectorConfig
-from .connector_components.models import ModbusTCPClientConfig, OPCUAClientConfig, S7ClientConfig
+from .connector_components.models import (
+    ADSClientConfig, HTTPClientConfig, ModbusTCPClientConfig, MQTTSourceConfig, OPCUAClientConfig, S7ClientConfig,
+)
 from .connector_components.mapping import MappingEngine
 from .connector_components.mqtt_pub_class import MqttPublisher
 from .connector_components.s7_client_class import S7Client
@@ -101,6 +103,16 @@ class Connector:
             return S7Client(
                 S7ClientConfig(**c.connection.model_dump())
             )
+        # Imported on use, so a missing library only affects its own protocol.
+        if c.protocol == "ads":
+            from .connector_components.ads_client_class import ADSClient
+            return ADSClient(ADSClientConfig(**c.connection.model_dump()))
+        if c.protocol == "http":
+            from .connector_components.http_client_class import HTTPClient
+            return HTTPClient(HTTPClientConfig(**c.connection.model_dump()))
+        if c.protocol == "mqtt":
+            from .connector_components.mqtt_source_class import MQTTSourceClient
+            return MQTTSourceClient(MQTTSourceConfig(**c.connection.model_dump()))
         raise ValueError(f"unsupported protocol: {c.protocol}")
 
     def _publish(self, dp: dict, value):
