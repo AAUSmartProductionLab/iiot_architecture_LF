@@ -65,6 +65,8 @@ def parse_pimc(submodel: dict) -> list[dict]:
             transform = {e["idShort"]: _number(e.get("value"))
                          for e in (_child(s, "ValueTransform") or {}).get("value", [])
                          if e.get("value") not in (None, "")}
+            if isinstance(transform.get("ValueMap"), list):
+                transform["ValueMap"] = {_prop(e, "SourceValue"): _prop(e, "SinkValue") for e in transform["ValueMap"]}
             out.append({
                 "device": device,
                 "sink": keys[-1],

@@ -5,8 +5,8 @@ Subscribes once to the wildcard `uns/#` (covers all current + future device
 topics, no broker restart) and to BaSyx submodel events. Device AID
 create/update events (diff-gated) populate `topic_map`; delete events (and
 datapoints dropped from an AID) remove their mappings. Data messages are looked
-up and inserted into `measurements`. AAS is the config source only — telemetry
-values never flow through the AAS.
+up and inserted into `measurements`. The AAS is the config source; telemetry only
+flows into it for devices that have an AIMC (see aimc.py).
 """
 
 import hashlib
@@ -18,6 +18,7 @@ import httpx
 import paho.mqtt.client as mqtt
 
 from . import config
+from .aimc import LiveValues, is_aimc
 from .aid_parser import _device_from_id, parse_aid
 from .mapping_parser import ID_SHORT as PIMC, id_short, parse_pimc
 from .timescale import Timescale
@@ -26,6 +27,7 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("ingestor")
 
 ts = Timescale(config.TS_DSN)
+live = LiveValues(config.BASYX_URL, config.LIVE_VALUE_INTERVAL)
 _signatures: dict[str, str] = {}  # device -> schema signature (diff-gate)
 _lineage: dict[str, list[dict]] = {}  # device -> sinks of its interface mapping (PIMC)
 
@@ -66,6 +68,9 @@ def apply_aid(submodel: dict) -> None:
     if (submodel or {}).get("idShort") == PIMC:
         apply_pimc(submodel)
         return
+    if is_aimc(submodel):
+        live.configure(submodel)
+        return
     points = parse_aid(submodel)
     if not points:
         return
@@ -87,6 +92,7 @@ def remove_aid(submodel: dict) -> None:
     if (submodel or {}).get("idShort") == PIMC:
         _lineage.pop(_device_from_id(submodel.get("id", "")), None)
         return
+    live.remove((submodel or {}).get("id", ""))
     if not submodel or submodel.get("idShort") != "AssetInterfacesDescription":
         return
     device = _device_from_id(submodel.get("id", ""))
@@ -127,11 +133,14 @@ def on_message(client, userdata, msg) -> None:
         if msg.topic.startswith("sm-repository/"):
             if not config.AUTO_MAPPING_ENABLED:
                 return
+            if "/submodelElements/" in msg.topic:
+                return  # single elements, e.g. the live values written by aimc.py
             submodel = json.loads(msg.payload)
             if msg.topic.endswith("/deleted"):
                 remove_aid(submodel)
             else:
                 apply_aid(submodel)
+                live.restore((submodel or {}).get("id", ""))
             return
         # data plane
         try:
@@ -142,6 +151,8 @@ def on_message(client, userdata, msg) -> None:
         value, stamp = _sample(payload)
         meta = ts.lookup(msg.topic) or {}
         ts.insert(msg.topic, value, meta.get("device"), meta.get("datapoint"), meta.get("unit"), stamp)
+        if meta.get("datapoint"):
+            live.on_message(meta.get("device"), id_short(meta["datapoint"]), payload)
     except Exception:
         log.exception("message handling failed: %s", msg.topic)
 
@@ -160,6 +171,8 @@ def on_connect(client, userdata, flags, reason_code, properties) -> None:
 def main() -> None:
     ts.connect()
     backfill()
+    if config.AUTO_MAPPING_ENABLED:
+        live.start()
 
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="timescale-ingestor")
     client.on_connect = on_connect

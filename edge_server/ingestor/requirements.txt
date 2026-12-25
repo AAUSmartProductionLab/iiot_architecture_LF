@@ -1,3 +1,4 @@
 paho-mqtt>=2.0,<3
 psycopg[binary]>=3.1,<4
 httpx>=0.27,<1
+lupa>=2,<3  # Lua transformations of AIMC 2.0 mappings

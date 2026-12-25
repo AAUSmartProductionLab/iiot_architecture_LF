@@ -18,3 +18,6 @@ EVENT_TOPIC = os.getenv("EVENT_TOPIC", "sm-repository/#")
 
 # Periodic BaSyx back-fill (safety net if an event was missed).
 REFRESH_INTERVAL = float(os.getenv("REFRESH_INTERVAL", "60"))
+
+# Live values in the AAS (aimc.py): shortest time between two write rounds, in seconds.
+LIVE_VALUE_INTERVAL = float(os.getenv("LIVE_VALUE_INTERVAL", "1"))
