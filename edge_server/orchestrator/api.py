@@ -6,8 +6,13 @@
   POST /api/gateways/register   manual fallback (mDNS unavailable)
   POST /api/provision           Web UI device config -> gateway + AAS
   POST /api/provision/from-aid  provision a device from its Asset Interfaces Description
+  POST /api/import              file (AAS, Thing Description, PLC export, CSV) -> connector
+  POST /api/aid/check           can a gateway read the asset from this AID?
+  GET  /api/aas/td              an AAS's interfaces as W3C Thing Descriptions
 """
 
+import base64
+import binascii
 import httpx
 import logging
 from datetime import datetime, timedelta, timezone
@@ -17,9 +22,11 @@ from pydantic import BaseModel, Field
 
 from . import config, measurements
 from .aas import ids
-from .aas.aid_import import connector_from_aid
+from .aas.aid_import import check_aid, connector_from_aid
 from .aas.bindings import BindingError
+from .aas.file_import import import_file
 from .aas.interface_mapping import mappings_from_pimc
+from .aas.td_export import aid_to_tds
 from .basyx_client import fetch_shell_with_submodels
 from .registration_service import registration_service
 from .registry import registry
@@ -117,6 +124,17 @@ async def aas_by_id(id: str):
         raise HTTPException(status_code=502, detail=f"BaSyx error: {e}")
 
 
+@router.get("/aas/td")
+async def thing_descriptions(id: str):
+    """W3C Thing Descriptions of an AAS's interfaces, keyed by the AID Interface's idShort,
+    for WoT consumers that do not read AAS."""
+    bundle = await aas_by_id(id)
+    aid = next((s for s in bundle["submodels"] if s.get("idShort") == "AssetInterfacesDescription"), None)
+    if not aid:
+        raise HTTPException(status_code=404, detail="the AAS has no AssetInterfacesDescription")
+    return aid_to_tds(aid, id)
+
+
 @router.get("/measurements/latest")
 async def measurements_latest():
     """Latest ingested value per device/datapoint (from TimescaleDB)."""
@@ -146,6 +164,7 @@ async def list_devices():
                     # Interface mapping and identity, so the dashboard can edit the
                     # mapping and re-provision without losing the rest.
                     "mappings": c.get("mappings") or [],
+                    "live_values": bool(c.get("live_values")),
                     "manufacturer": c.get("manufacturer"),
                     "model": c.get("model"),
                     "serial_number": c.get("serial_number"),
@@ -251,7 +270,7 @@ async def configure_gateway(gateway_id: str, req: ConfigureReq):
 class ProvisionReq(BaseModel):
     gateway_id: str
     device_id: str
-    protocol: str  # modbus-tcp, opcua, s7, usb, …
+    protocol: str  # modbus-tcp, opcua, s7, ads, http, mqtt
     connection: dict = {}  # protocol connection params
     # Polling interval in seconds; None -> the gateway's default (2.0 s).
     interval: float | None = Field(default=None, ge=0.05)
@@ -259,6 +278,8 @@ class ProvisionReq(BaseModel):
     # Interface mapping (sources -> transform -> sinks), see docs/interface-mapping.md.
     # Empty: every datapoint is published as read.
     mappings: list = []
+    # Also write the published values into the device AAS (docs/live-values.md).
+    live_values: bool = False
     # Optional real-world device identity (flows into the device Digital Nameplate).
     manufacturer: str | None = None
     model: str | None = None
@@ -309,6 +330,7 @@ class ProvisionFromAidReq(BaseModel):
     # Optional ProtocolInterfaceMappingConfiguration (or AIMC 2.0) submodel as AAS JSON
     # whose sources reference this AID: what to read, how to transform it, what to publish.
     mapping: dict | None = None
+    live_values: bool = False
     dry_run: bool = False  # only decode: return the connector without provisioning
     manufacturer: str | None = None
     model: str | None = None
@@ -319,7 +341,7 @@ class ProvisionFromAidReq(BaseModel):
 async def provision_from_aid(req: ProvisionFromAidReq):
     """Provision a device from its AID: no addresses are typed, the AID is the contract.
 
-    The source interface (S7, Modbus TCP or OPC UA) becomes the adapter config; the
+    The source interface (of any supported protocol) becomes the adapter config; the
     regenerated device AID then configures ingestion as for any other device. With a
     `mapping` (PIMC), only the mapped properties are read and the gateway publishes
     the mapping's sinks, transformed as the mapping says.
@@ -334,7 +356,43 @@ async def provision_from_aid(req: ProvisionFromAidReq):
     if req.dry_run:
         return {"connector": connector}
     identity = req.model_dump(include={"manufacturer", "model", "serial_number"}, exclude_none=True)
-    return await provision(ProvisionReq(gateway_id=req.gateway_id, **connector, **identity))
+    return await provision(ProvisionReq(gateway_id=req.gateway_id, live_values=req.live_values,
+                                        **connector, **identity))
+
+
+class ImportReq(BaseModel):
+    device_id: str = Field(min_length=1)
+    content_base64: str = Field(min_length=1, max_length=28_000_000)  # about 20 MB
+    interface: str | None = None  # idShort of the Interface to use, if there are several
+    db_number: int | None = Field(default=None, ge=1, le=65535)  # for a data block source
+    protocol: str | None = None  # for a CSV whose columns do not show it
+
+
+@router.post("/import")
+def import_device_file(req: ImportReq):
+    """Turn a file that describes a device into a connector, without provisioning it.
+
+    Accepts an AAS (AASX or JSON), a Thing Description, a TIA Portal data block source or
+    tag table, or a CSV; the format is recognised from the content.
+    """
+    try:
+        content = base64.b64decode(req.content_base64, validate=True)
+    except binascii.Error:
+        raise HTTPException(status_code=422, detail="content_base64 is not valid base64")
+    try:
+        return import_file(content, req.device_id, interface=req.interface, db_number=req.db_number,
+                           protocol=req.protocol)
+    except BindingError as e:
+        raise HTTPException(status_code=422, detail=f"cannot import the file: {e}")
+
+
+@router.post("/aid/check")
+def aid_check(aid: dict):
+    """Every problem that keeps a gateway from reading an asset through this AID."""
+    try:
+        return check_aid(aid)
+    except BindingError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
 
 @router.delete("/gateways/{gateway_id}/connectors/{device_key}")

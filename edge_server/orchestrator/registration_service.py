@@ -18,10 +18,11 @@ from .aas.digital_nameplate_builder import DigitalNameplateBuilder
 from .aas.element_factory import AASElementFactory
 from .aas.hierarchical_structures_builder import HierarchicalStructuresBuilder
 from .aas.interface_mapping import InterfaceMappingBuilder, published_points
+from .aas.operational_data import SUBMODELS as LIVE_SUBMODELS, OperationalDataBuilder
 from .aas.semantic_ids import SemanticIdFactory
 from .aas.software_nameplate_builder import SoftwareNameplateBuilder
 from .aas.time_series_builder import TimeSeriesBuilder
-from .basyx_client import delete_shell_with_submodels, upsert_shell, upsert_submodel
+from .basyx_client import delete_shell_with_submodels, delete_submodel, upsert_shell, upsert_submodel
 
 log = logging.getLogger("registration")
 
@@ -49,6 +50,7 @@ class RegistrationService:
         self.shell = AASBuilder(sf, ef)
         self.timeseries = TimeSeriesBuilder(sf, ef)
         self.mapping = InterfaceMappingBuilder(sf, ef)
+        self.live = OperationalDataBuilder()
 
     @staticmethod
     def _gateway_mqtt(manifest: dict) -> dict:
@@ -120,6 +122,10 @@ class RegistrationService:
         submodel_names = ["Nameplate", "AssetInterfacesDescription", mapping.id_short, "HierarchicalStructures"]
         submodels.append(self.timeseries.build(dsys, datapoints=published, api_base=config.public_api_base()))
         submodel_names.append("TimeSeries")
+
+        if connector.get("live_values"):
+            submodels += self.live.build(dsys, published)
+            submodel_names += LIVE_SUBMODELS
 
         # Software Nameplate only if the device actually reports SW/firmware.
         fw = connector.get("firmware_version")
@@ -229,11 +235,28 @@ class RegistrationService:
             "gateway_id": gateway_record.get("gateway_id"),
         }
         result = await self.register_gateway(manifest, network)
+        await self._drop_live_values(gateway_record, manifest)
         # Keep the registry's cached manifest in sync (so /api/devices is current).
         gateway_record["manifest"] = manifest
         gateway_record["device_count"] = len(manifest.get("configured_connectors", []))
         result["connector"] = r.json()
         return result
+
+    async def _drop_live_values(self, gateway_record: dict, manifest: dict) -> None:
+        """Delete the live-value submodels of devices that had `live_values` and no longer do:
+        their shell no longer refers to them, but the ingestor would go on filling them."""
+        def with_live_values(m: dict | None) -> set[str]:
+            return {c.get("device_key") or c.get("device_id")
+                    for c in (m or {}).get("configured_connectors", []) if c.get("live_values")}
+
+        stale = with_live_values(gateway_record.get("manifest")) - with_live_values(manifest)
+        if not stale:
+            return
+        async with httpx.AsyncClient(timeout=config.HTTP_TIMEOUT) as client:
+            for device_key in stale:
+                dsys = ids.device_system_id(manifest["serial_number"], device_key)
+                for name in LIVE_SUBMODELS:
+                    await delete_submodel(client, ids.submodel_id(dsys, name))
 
     async def deprovision_device(self, gateway_record: dict, device_key: str) -> dict:
         """Remove a connector from the gateway, delete its AAS, and re-sync.

@@ -26,7 +26,16 @@ Bindings
   until IDTA or W3C publish a stable one. Both are in constants, and the draft's
   interface IRI is accepted on import.
 
-Decoding is strict for S7: explicit terms win over the href
+* Beckhoff ADS (``adsv_``): **not covered by AID 1.2** either, and brought in the same
+  way as S7 (ADS_NS), aligned with the W3C ADS binding draft (bindings/protocols/ads,
+  provisional namespace https://www.w3.org/2026/wot/ads).
+* HTTP (``htv_``): IDTA 02017 section 2.24.1, reading with GET.
+* MQTT (``mqv_``): IDTA 02017 section 2.24.3, for devices that publish themselves.
+
+HTTP and MQTT payloads are JSON documents. Which part of the document a datapoint is,
+is not a form term: the AID describes it with nested `properties` (Encoded.value_paths).
+
+Decoding is strict for S7 and ADS: explicit terms win over the href
 address, a form whose href and terms describe different locations is rejected,
 and a DB address without a DB number is rejected.
 """
@@ -35,7 +44,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 # --- vocabularies -------------------------------------------------------------
 
@@ -49,12 +58,18 @@ S7_NS = "https://smart-production.aau.dk/idta/AssetInterfacesDescription/S7/1/0/
 # Interface IRI of the W3C WoT S7Comm binding draft (provisional) and of earlier AIDs
 # of this project; recognised on import.
 S7_LEGACY_IRIS = ("https://www.w3.org/2026/wot/s7comm",)
+# The same for Beckhoff ADS: this project's vocabulary, and the W3C draft's IRI on import.
+ADS_NS = "https://smart-production.aau.dk/idta/AssetInterfacesDescription/ADS/1/0/"
+ADS_DRAFT_IRIS = ("https://www.w3.org/2026/wot/ads",)
+HTTP_NS = "https://www.w3.org/2011/http#"
+MQTT_NS = "https://www.w3.org/2019/wot/mqtt#"
 
 # Interface supplementalSemanticIds (IDTA 02017 Table 3; S7 is this project's).
 PROTOCOL_IRIS = {
     "modbus-tcp": "http://www.w3.org/2011/modbus",
     "opcua": "http://opcfoundation.org/UA/WoT-Binding/",
     "s7": S7_NS.rstrip("/"),
+    "ads": ADS_NS.rstrip("/"),
     "mqtt": "http://www.w3.org/2011/mqtt",
     "http": "http://www.w3.org/2011/http",
 }
@@ -78,6 +93,8 @@ class Encoded:
     endpoint_terms: list[Term] = field(default_factory=list)
     forms: list[list[Term]] = field(default_factory=list)  # one per datapoint, in order
     json_types: list[str] = field(default_factory=list)  # WoT/JSON-schema `type` per datapoint
+    # Per datapoint, the JSON Pointer tokens of its value in the payload (HTTP, MQTT).
+    value_paths: list[list[str]] = field(default_factory=list)
 
 
 class BindingError(ValueError):
@@ -91,7 +108,7 @@ def json_type(datatype: str) -> str:
         return "boolean"
     if d in ("real", "lreal", "float", "float32", "float64", "double", "number"):
         return "number"
-    if d in ("bytes", "string"):
+    if d in ("bytes", "string", "wstring"):
         return "string"
     return "integer"
 
@@ -361,22 +378,213 @@ def decode_opcua(base: str, endpoint: dict, forms: dict) -> tuple[dict, dict, st
     return {"endpoint_url": base}, {"node_id": unquote(href[len("/?id="):])}, ""
 
 
+# --- Beckhoff ADS -------------------------------------------------------------------
+
+ADS_TYPES = ("BOOL", "BYTE", "WORD", "DWORD", "LWORD", "SINT", "USINT", "INT", "UINT", "DINT", "UDINT",
+             "LINT", "ULINT", "REAL", "LREAL", "STRING", "WSTRING")
+_ADS_ALIASES = {"FLOAT32": "REAL", "FLOAT64": "LREAL", "INT8": "SINT", "UINT8": "USINT", "INT16": "INT",
+                "UINT16": "UINT", "INT32": "DINT", "UINT32": "UDINT", "INT64": "LINT", "UINT64": "ULINT"}
+_ADS_SYMBOL = re.compile(r"^\.?[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[-?\d+\])*$", re.ASCII)
+_ADS_INDEX = re.compile(r"^(0x[0-9A-Fa-f]+|\d+)/(0x[0-9A-Fa-f]+|\d+)$")
+_IPV4 = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
+_ADS_DEFAULT_PORT = 851
+_ADS_DEFAULT_LENGTH = 80
+
+
+def _ads_term(name: str, value) -> Term:
+    return Term(f"adsv_{name}", value, ADS_NS + name)
+
+
+def encode_ads(connection: dict, datapoints: list[dict], interval: float | None) -> Encoded:
+    host = connection.get("host", "")
+    # connection["local_ams_net_id"] identifies the gateway, not the asset: not in the AID.
+    enc = Encoded(base=f"ads://{host}/", content_type="application/octet-stream", endpoint_terms=[
+        _ads_term("amsNetId", connection.get("ams_net_id") or f"{host}.1.1"),
+        _ads_term("amsPort", int(connection.get("ams_port") or _ADS_DEFAULT_PORT)),
+    ])
+    for dp in datapoints:
+        addr = dp.get("address") or {}
+        ads_type = str(dp.get("datatype") or "real").upper()
+        ads_type = _ADS_ALIASES.get(ads_type, ads_type)
+        if ads_type not in ADS_TYPES:
+            raise BindingError(f"unsupported ADS datatype {dp.get('datatype')!r}")
+        symbol = addr.get("symbol")
+        href = quote(symbol, safe=".") if symbol else f"{addr['index_group']:#x}/{addr['index_offset']}"
+        terms = [Term("href", href, HCTL_NS + "hasTarget"),
+                 Term("contentType", "application/octet-stream", HCTL_NS + "forContentType"),
+                 _ads_term("service", "Read"),
+                 _ads_term("type", ads_type)]
+        if not symbol:
+            terms += [_ads_term("indexGroup", addr["index_group"]), _ads_term("indexOffset", addr["index_offset"])]
+        if ads_type in ("STRING", "WSTRING") and int(addr.get("length") or _ADS_DEFAULT_LENGTH) != _ADS_DEFAULT_LENGTH:
+            terms.append(_ads_term("length", int(addr["length"])))
+        if interval:
+            terms.append(_ads_term("pollingTime", int(round(interval * 1000))))
+        enc.forms.append(terms)
+        enc.json_types.append(json_type(ads_type))
+    return enc
+
+
+def decode_ads(base: str, endpoint: dict, forms: dict) -> tuple[dict, dict, str]:
+    u = urlsplit(base)
+    if u.scheme != "ads" or not u.hostname:
+        raise BindingError(f"ADS base must be ads://host/, got {base!r}")
+    if u.port not in (None, 48898):
+        raise BindingError(f"ADS port {u.port} is not supported by this adapter (only 48898)")
+    net_id = forms.get("adsv_amsNetId") or endpoint.get("adsv_amsNetId")
+    if not net_id:
+        if not _IPV4.match(u.hostname):
+            raise BindingError("adsv_amsNetId is required when the ADS host is a name")
+        net_id = f"{u.hostname}.1.1"
+    port = int_or(forms.get("adsv_amsPort") or endpoint.get("adsv_amsPort")) or _ADS_DEFAULT_PORT
+    connection = {"host": u.hostname, "ams_net_id": str(net_id), "ams_port": port}
+
+    unsupported = [k for k in ("elementCount", "structureDefinition") if forms.get(f"adsv_{k}") not in (None, "")]
+    if unsupported:
+        raise BindingError(f"adsv_{unsupported[0]}: arrays and structures are not supported, describe each "
+                           "element as its own property")
+    if number_or(forms.get("adsv_scale"), 1) != 1 or number_or(forms.get("adsv_offset"), 0) != 0:
+        raise BindingError("adsv_scale/adsv_offset are not supported: put the scaling in the interface mapping")
+    if forms.get("adsv_service", "Read") not in ("Read", "AddDeviceNotification"):
+        raise BindingError(f"adsv_service {forms['adsv_service']!r} does not read a value")
+
+    target = unquote(str(forms.get("href") or "")).removeprefix("./")
+    index = _ADS_INDEX.match(target)
+    located = (int(index[1], 0), int(index[2], 0)) if index else None
+    if forms.get("adsv_indexGroup") not in (None, ""):
+        if forms.get("adsv_indexOffset") in (None, ""):
+            raise BindingError("adsv_indexOffset is required when adsv_indexGroup is present")
+        explicit = (int_or(forms["adsv_indexGroup"]), int_or(forms["adsv_indexOffset"]))
+        if located and located != explicit:
+            raise BindingError(f"href {target!r} and adsv_indexGroup/adsv_indexOffset describe different locations")
+        located = explicit
+    if located:
+        address = {"index_group": located[0], "index_offset": located[1]}
+    elif _ADS_SYMBOL.match(target):
+        address = {"symbol": target}
+    else:
+        raise BindingError(f"ADS form has no symbol name or index group and offset: {target!r}")
+
+    ads_type = str(forms.get("adsv_type") or "").removeprefix("adsv:").upper()
+    if ads_type not in ADS_TYPES:
+        raise BindingError(f"ADS type {ads_type!r} not supported by this adapter")
+    if ads_type in ("STRING", "WSTRING") and forms.get("adsv_length"):
+        address["length"] = int_or(forms["adsv_length"])
+    return connection, address, ads_type.lower()
+
+
+# --- HTTP -----------------------------------------------------------------------------
+
+def pointer_tokens(pointer: str | None) -> list[str]:
+    """JSON Pointer (RFC 6901) -> tokens; the adapter validates the pointer."""
+    return [t.replace("~1", "/").replace("~0", "~") for t in (pointer or "").split("/")[1:]]
+
+
+def pointer(tokens: list[str]) -> str:
+    return "".join("/" + t.replace("~", "~0").replace("/", "~1") for t in tokens)
+
+
+def encode_http(connection: dict, datapoints: list[dict], interval: float | None) -> Encoded:
+    enc = Encoded(base=connection.get("base_url", "").rstrip("/") + "/", content_type="application/json")
+    for dp in datapoints:
+        addr = dp.get("address") or {}
+        enc.forms.append([
+            Term("href", str(addr.get("path") or "").lstrip("/"), HCTL_NS + "hasTarget"),
+            Term("contentType", "application/json", HCTL_NS + "forContentType"),
+            Term("htv_methodName", "GET", HTTP_NS + "methodName"),
+        ])
+        enc.json_types.append(json_type(dp.get("datatype", "")))
+        enc.value_paths.append(pointer_tokens(addr.get("value_path")))
+    return enc
+
+
+def decode_http(base: str, endpoint: dict, forms: dict) -> tuple[dict, dict, str]:
+    method = str(forms.get("htv_methodName") or "GET").upper()
+    if method != "GET":
+        raise BindingError(f"HTTP method {method} is not supported (only GET)")
+    b = urlsplit(base)
+    if b.scheme not in ("http", "https") or not b.hostname:
+        raise BindingError(f"HTTP base must be http://host[:port]/ or https://..., got {base!r}")
+    origin = f"{b.scheme}://{b.netloc}"
+    # The base path is only a prefix of the target when the href is relative to it.
+    base_path = b.path[:b.path.rfind("/") + 1] or "/"
+    target = urlsplit(urljoin(f"{origin}{base_path}", str(forms.get("href") or "")))
+    if f"{target.scheme}://{target.netloc}" != origin:
+        raise BindingError(f"href {forms.get('href')!r} points at another host than the interface")
+    # base_url is always the origin: hrefs may be relative to the base path or to the root,
+    # and all properties of an interface share one connection.
+    path = target.path.lstrip("/") + (f"?{target.query}" if target.query else "")
+    return {"base_url": origin}, {"path": path}, ""
+
+
+# --- MQTT (devices that publish themselves) ---------------------------------------------
+
+def encode_mqtt(connection: dict, datapoints: list[dict], interval: float | None) -> Encoded:
+    enc = Encoded(base=f"mqtt://{connection.get('host', '')}:{connection.get('port') or 1883}",
+                  content_type="application/json")
+    for dp in datapoints:
+        addr = dp.get("address") or {}
+        enc.forms.append([
+            Term("href", addr.get("topic", ""), HCTL_NS + "hasTarget"),
+            Term("contentType", "application/json", HCTL_NS + "forContentType"),
+            Term("mqv_controlPacket", "subscribe", MQTT_NS + "ControlPacket"),
+            Term("mqv_qos", str(addr.get("qos") or 0), MQTT_NS + "hasQoSFlag"),
+        ])
+        enc.json_types.append(json_type(dp.get("datatype", "")))
+        enc.value_paths.append(pointer_tokens(addr.get("value_path")))
+    return enc
+
+
+_MQTT_QOS = {"atMostOnce": 0, "atLeastOnce": 1, "exactlyOnce": 2}
+
+
+def decode_mqtt(base: str, endpoint: dict, forms: dict) -> tuple[dict, dict, str]:
+    u = urlsplit(base)
+    if u.scheme != "mqtt" or not u.hostname:
+        raise BindingError(f"MQTT base must be mqtt://host[:port] (without TLS), got {base!r}")
+    if str(forms.get("mqv_controlPacket") or "subscribe").removeprefix("mqv:") != "subscribe":
+        raise BindingError(f"mqv_controlPacket {forms['mqv_controlPacket']!r} does not read a value")
+    topic = str(forms.get("href") or "")
+    if not topic:
+        raise BindingError("the MQTT form has no topic in href")
+    if "+" in topic or "#" in topic:
+        raise BindingError(f"topic {topic!r} has wildcards: describe one topic per property")
+    qos = _MQTT_QOS.get(str(forms.get("mqv_qos")), int_or(forms.get("mqv_qos")) or 0)
+    return {"host": u.hostname, "port": u.port or 1883}, {"topic": topic, "qos": qos}, ""
+
+
 # --- registry -----------------------------------------------------------------------
 
-ENCODERS = {"s7": encode_s7, "modbus-tcp": encode_modbus, "opcua": encode_opcua}
-DECODERS = {"s7": decode_s7, "modbus-tcp": decode_modbus, "opcua": decode_opcua}
+ENCODERS = {"s7": encode_s7, "modbus-tcp": encode_modbus, "opcua": encode_opcua, "ads": encode_ads,
+            "http": encode_http, "mqtt": encode_mqtt}
+DECODERS = {"s7": decode_s7, "modbus-tcp": decode_modbus, "opcua": decode_opcua, "ads": decode_ads,
+            "http": decode_http, "mqtt": decode_mqtt}
+# Protocols whose value is a part of a JSON payload, described by nested `properties`.
+PAYLOAD_PROTOCOLS = ("http", "mqtt")
+SCHEMES = {"s7": "s7", "modbus+tcp": "modbus-tcp", "opc.tcp": "opcua", "ads": "ads",
+           "http": "http", "https": "http", "mqtt": "mqtt"}
 
 
 def protocol_of(supplemental_iris: list[str], base: str = "") -> str | None:
     """Project protocol id for an AID Interface, from its supplementalSemanticIds (or base scheme)."""
     by_iri = {v.rstrip("/#"): k for k, v in PROTOCOL_IRIS.items()}
     by_iri.update({iri: "s7" for iri in S7_LEGACY_IRIS})
+    by_iri.update({iri: "ads" for iri in ADS_DRAFT_IRIS})
+    by_iri["https://www.w3.org/2011/http"] = "http"
+    by_iri["https://www.w3.org/2019/wot/modbus"] = "modbus-tcp"
     for iri in supplemental_iris:
         p = by_iri.get(iri.rstrip("/#"))
         if p:
             return p
     scheme = urlsplit(base).scheme
-    return {"s7": "s7", "modbus+tcp": "modbus-tcp", "opc.tcp": "opcua"}.get(scheme)
+    return SCHEMES.get(scheme)
+
+
+def number_or(value, default):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def int_or(value):

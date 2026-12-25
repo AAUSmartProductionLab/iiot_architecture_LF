@@ -1,6 +1,6 @@
 """AID -> W3C WoT Thing Description (IDTA 02017 Annex D mapping).
 
-Makes the claim that the S7 extension maps 1:1 to a Thing Description checkable:
+Served by GET /api/aas/td. Makes the claim that the S7 and ADS extensions map 1:1 to a Thing Description checkable:
 every `<prefix>_<term>` form element becomes `<prefix>:<term>` and the prefix is
 declared in @context with the binding's namespace, so a WoT consumer (e.g.
 node-wot) can read the result. Values are kept as stored; numeric binding terms
@@ -10,10 +10,11 @@ are turned back into numbers.
 from __future__ import annotations
 
 from . import bindings
-from .aid_import import _child, _children, _flat
+from .aid_import import _child, _children, _flat, _semantic_ref
 
 CONTEXT_PREFIXES = {
     "s7v": bindings.S7_NS,
+    "adsv": bindings.ADS_NS,
     "modv": bindings.MODBUS_NS,
     "uav": bindings.OPCUA_NS,
     "mqv": "https://www.w3.org/2019/wot/mqtt#",
@@ -21,7 +22,8 @@ CONTEXT_PREFIXES = {
 }
 _NUMERIC = {"s7v:dbNumber", "s7v:byteOffset", "s7v:bitOffset", "s7v:length", "s7v:pollingTime",
             "s7v:timeout", "s7v:pduSize", "s7v:localTsap", "s7v:remoteTsap", "modv:pollingTime",
-            "modv:timeout"}
+            "modv:timeout", "adsv:amsPort", "adsv:indexGroup", "adsv:indexOffset", "adsv:length",
+            "adsv:pollingTime"}
 
 
 def _term(key: str) -> str:
@@ -43,9 +45,25 @@ def _value(key: str, v):
 def _schema(aff: dict) -> dict:
     p = _flat(aff)
     out = {k: p[k] for k in ("title", "type", "unit") if p.get(k) not in (None, "")}
+    number = int if out.get("type") == "integer" else float
+    limits = _child(aff, "min_max") or {}
+    for term, bound in (("minimum", "min"), ("maximum", "max")):
+        if limits.get(bound) not in (None, ""):
+            out[term] = number(limits[bound])
+    allowed = [e.get("value") for e in _children(_child(aff, "enum"))]
+    if allowed:  # the AID stores them as text
+        out["enum"] = [number(v) if out.get("type") in ("integer", "number") else
+                       str(v).lower() == "true" if out.get("type") == "boolean" else v for v in allowed]
+    if _semantic_ref(aff):
+        out["@type"] = _semantic_ref(aff)
     nested = _child(aff, "properties")
     if nested:
-        out["properties"] = {n["idShort"]: _schema(n) for n in _children(nested)}
+        out["properties"] = {str(_flat(n).get("key") or n["idShort"]): _schema(n) for n in _children(nested)}
+    items = _child(aff, "items")
+    if items:
+        index = str(_flat(items).get("key") or "")
+        # One element of an array: TD 1.1 lists the schemas of the elements in order.
+        out["items"] = [{} for _ in range(int(index))] + [_schema(items)] if index.isdigit() else _schema(items)
     return out
 
 

@@ -52,6 +52,12 @@ async def upsert_shell(client: httpx.AsyncClient, aas_obj) -> None:
     await _upsert(client, "shells", to_validated_json(aas_obj))
 
 
+async def delete_submodel(client: httpx.AsyncClient, submodel_id: str) -> None:
+    r = await client.delete(f"{BASYX}/submodels/{b64(submodel_id)}")
+    if r.status_code != 404:
+        r.raise_for_status()
+
+
 async def delete_shell_with_submodels(aas_id: str) -> bool:
     """Delete a shell and its referenced submodels from BaSyx (idempotent).
 

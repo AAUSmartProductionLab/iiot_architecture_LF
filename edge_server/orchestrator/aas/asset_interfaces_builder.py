@@ -10,12 +10,13 @@ protocol-specific `forms`). All static documentation — never values.
                    uses (Modbus, OPC UA, S7/snap7, USB, …) AND the MQTT interface
                    (the topic from which the published data can be read).
 
-Protocols with a binding in `bindings.py` (Modbus TCP, OPC UA and the S7 extension)
-get standard IDTA 02017 form terms with semanticIds, so the AID can configure an
+Protocols with a binding in `bindings.py` (Modbus TCP, OPC UA, HTTP, MQTT and the S7
+and ADS extensions) get standard IDTA 02017 form terms with semanticIds, so the AID can configure an
 adapter again (see `aid_import.py`). Other protocols fall back to rendering the
 raw `connection` and `address` fields.
 """
 
+import math
 import re
 
 from basyx.aas import model
@@ -24,6 +25,7 @@ from . import bindings, ids
 
 AID = "https://admin-shell.io/idta/AssetInterfacesDescription/1/0/"
 JSON_SCHEMA = "https://www.w3.org/2019/wot/json-schema#"
+RDF_TYPE = "https://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 
 DEFAULT_REST_ENDPOINTS = [
     {"name": "manifest", "path": "/api/manifest", "method": "GET"},
@@ -104,17 +106,67 @@ class AssetInterfacesBuilder:
             semantic_id=self._ref(bindings.TD_NS + "hasForm"),
         )
 
-    def _property_affordance(self, dp: dict, forms, wot_type: str | None = None):
+    def _type(self, wot_type: str):
+        return self.ef.create_property("type", wot_type, semantic_id=self._ref(RDF_TYPE))
+
+    def _value_schema(self, dp: dict, wot_type: str) -> list:
+        """What a value means and which values it can have: unit, min_max, enum, valueSemantics."""
+        out = []
+        if dp.get("unit"):
+            out.append(self.ef.create_property("unit", dp["unit"], semantic_id=self._ref("https://schema.org/unitCode")))
+        low, high = dp.get("min"), dp.get("max")
+        if (low is not None or high is not None) and wot_type in ("number", "integer"):
+            whole = wot_type == "integer"
+            out.append(model.Range(
+                id_short="min_max", value_type=model.datatypes.Integer if whole else model.datatypes.Float,
+                min=None if low is None else (math.ceil(low) if whole else model.datatypes.Float(low)),
+                max=None if high is None else (math.floor(high) if whole else model.datatypes.Float(high)),
+                semantic_id=self._ref(AID + "minMaxRange"),
+                supplemental_semantic_id=[self._ref(JSON_SCHEMA + term) for term, v in
+                                          (("minimum", low), ("maximum", high)) if v is not None]))
+        if dp.get("enum"):
+            out.append(model.SubmodelElementList(
+                id_short="enum", type_value_list_element=model.Property, value_type_list_element=model.datatypes.String,
+                semantic_id=self._ref(JSON_SCHEMA + "enum"),
+                value=[model.Property(id_short=None, value_type=model.datatypes.String, value=str(v))
+                       for v in dp["enum"]]))
+        if dp.get("semantic_id"):
+            out.append(self.ef.create_reference_element("valueSemantics", self._ref(dp["semantic_id"]),
+                                                        semantic_id=self._ref(AID + "valueSemantics")))
+        return out
+
+    def _payload_schema(self, dp: dict, wot_type: str, path: list[str]) -> list:
+        """Schema elements of a payload in which `path` (JSON Pointer tokens) leads to the
+        datapoint: nested `properties` for object members, `items` for array elements.
+
+        AID 1.2 describes all elements of an array alike; the `key` inside `items` says
+        which element the datapoint is (an addition of this project)."""
         ef = self.ef
+        if not path:
+            return [self._type(wot_type), *self._value_schema(dp, wot_type)]
+        token, rest = path[0], path[1:]
+        inner = self._payload_schema(dp, wot_type, rest)
+        if token.isdigit():
+            key = ef.create_property("key", token, semantic_id=self._ref(AID + "key"))
+            return [self._type("array"),
+                    ef.create_collection("items", [key, *inner], semantic_id=self._ref(JSON_SCHEMA + "items"))]
+        id_short = ids.id_short(token)
+        if id_short != token:
+            inner = [ef.create_property("key", token, semantic_id=self._ref(AID + "key")), *inner]
+        member = ef.create_collection(id_short, inner, semantic_id=self._ref(JSON_SCHEMA + "propertyName"))
+        return [self._type("object"),
+                ef.create_collection("properties", [member], semantic_id=self._ref(JSON_SCHEMA + "properties"))]
+
+    def _property_affordance(self, dp: dict, forms, wot_type: str | None = None, path: list[str] | None = None):
+        ef = self.ef
+        wot_type = wot_type or bindings.json_type(dp.get("datatype", ""))
         return ef.create_collection(
             ids.id_short(dp.get("name", "datapoint")),
             [
                 ef.create_property("key", dp.get("name", ""), semantic_id=self._ref(AID + "key")),
                 ef.create_property("title", dp.get("description") or dp.get("name", ""),
                                    semantic_id=self._ref(bindings.TD_NS + "title")),
-                ef.create_property("type", wot_type or bindings.json_type(dp.get("datatype", "")),
-                                   semantic_id=self._ref("https://www.w3.org/1999/02/22-rdf-syntax-ns#type")),
-                ef.create_property("unit", dp.get("unit", ""), semantic_id=self._ref("https://schema.org/unitCode")),
+                *self._payload_schema(dp, wot_type, path or []),
                 ef.create_property("observable", True, semantic_id=self._ref(bindings.TD_NS + "isObservable")),
                 forms,
             ],
@@ -219,8 +271,9 @@ class AssetInterfacesBuilder:
         if encoder:
             enc = encoder(connection, datapoints, interval)
             props = [
-                self._property_affordance(dp, self._forms(terms), wot_type)
-                for dp, terms, wot_type in zip(datapoints, enc.forms, enc.json_types)
+                self._property_affordance(dp, self._forms(terms), wot_type, path)
+                for dp, terms, wot_type, path in zip(datapoints, enc.forms, enc.json_types,
+                                                     enc.value_paths or [[]] * len(datapoints))
             ]
             return self._interface(
                 self.source_interface_id(protocol),
@@ -277,26 +330,28 @@ class AssetInterfacesBuilder:
             self.sf.MQTT_PROTOCOL,
         )
 
-    def _nested(self, name: str, wot_type: str, unit: str, title: str):
+    def _nested(self, name: str, wot_type: str, schema: list, title: str):
         """A nested {property_name} of an object-schema datapoint (IDTA 02017 section 2.17-2.19)."""
         ef = self.ef
         items = [
             ef.create_property("title", title, semantic_id=self._ref(bindings.TD_NS + "title")),
-            ef.create_property("type", wot_type, semantic_id=self._ref("https://www.w3.org/1999/02/22-rdf-syntax-ns#type")),
+            self._type(wot_type),
+            *schema,
         ]
-        if unit:
-            items.append(ef.create_property("unit", unit, semantic_id=self._ref("https://schema.org/unitCode")))
         return ef.create_collection(name, items, semantic_id=self._ref(JSON_SCHEMA + "propertyName"))
 
     def _mqtt_affordance(self, dp: dict, forms):
         """The adapters publish {"value": <reading>, "ts": <unix seconds>}, so the MQTT
-        datapoint is an object schema with two nested properties, not a bare scalar."""
+        datapoint is an object schema with two nested properties, not a bare scalar. A sink
+        with payload "value" publishes the bare value, and is described as such."""
         ef = self.ef
         name = dp.get("name", "")
+        wot_type = bindings.json_type(dp.get("datatype", ""))
+        if dp.get("payload") == "value":
+            return self._property_affordance(dp, forms, wot_type)
         nested = ef.create_collection("properties", [
-            self._nested("value", bindings.json_type(dp.get("datatype", "")), dp.get("unit", ""),
-                         dp.get("description") or name),
-            self._nested("ts", "number", "s", "Acquisition time at the gateway, seconds since the Unix epoch"),
+            self._nested("value", wot_type, self._value_schema(dp, wot_type), dp.get("description") or name),
+            self._nested("ts", "number", self._value_schema({"unit": "s"}, "number"), "Acquisition time at the gateway, seconds since the Unix epoch"),
         ], semantic_id=self._ref(JSON_SCHEMA + "properties"))
         return ef.create_collection(
             ids.id_short(name or "datapoint"),
@@ -304,8 +359,7 @@ class AssetInterfacesBuilder:
                 ef.create_property("key", name, semantic_id=self._ref(AID + "key")),
                 ef.create_property("title", dp.get("description") or name,
                                    semantic_id=self._ref(bindings.TD_NS + "title")),
-                ef.create_property("type", "object",
-                                   semantic_id=self._ref("https://www.w3.org/1999/02/22-rdf-syntax-ns#type")),
+                self._type("object"),
                 ef.create_property("observable", True, semantic_id=self._ref(bindings.TD_NS + "isObservable")),
                 forms,
                 nested,
@@ -317,6 +371,8 @@ class AssetInterfacesBuilder:
     @staticmethod
     def source_interface_id(protocol: str) -> str:
         """idShort of the device's source interface (referenced by the interface mapping)."""
+        if (protocol or "").lower() == "mqtt":
+            return "InterfaceMQTTSource"  # InterfaceMQTT is what the gateway publishes
         return f"Interface{_pascal(protocol)}"
 
     def build_device(

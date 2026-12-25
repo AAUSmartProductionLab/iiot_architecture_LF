@@ -1,7 +1,7 @@
 """Protocol Interface Mapping Configuration (PIMC): the gateway's mapping as a submodel.
 
 The AID (IDTA 02017) of a device describes two interfaces: the source interface the
-gateway reads (S7, Modbus TCP, OPC UA) and the MQTT interface it publishes on. What
+gateway reads (S7, Modbus TCP, OPC UA, ADS, HTTP or MQTT) and the MQTT interface it publishes on. What
 happens in between (which source feeds which topic, scaling, unit conversion, type
 casts, the {value, ts} payload) was so far only in the gateway's code. The PIMC
 describes it in the AAS, so the AAS holds the whole data path:
@@ -17,7 +17,9 @@ lists as future work. The PIMC adds, in its own namespace:
   MappingConfiguration/SourceInterface, SinkInterface   references to the AID interfaces
   MappingConfiguration/Executor                         the gateway AAS that runs the mapping
   Sink/ValueTransform                                   Scale, Offset, SourceUnit, SinkUnit,
-                                                        Round, Cast, Deadband (declarative)
+                                                        Min, Max, OutOfRange, Window, Aggregate,
+                                                        Round, ValueMap, Cast, Deadband,
+                                                        Heartbeat (declarative)
   Sink/PayloadFormat                                    value-ts | value
 
 Specification: docs/interface-mapping.md. This module builds the submodel from a
@@ -32,7 +34,7 @@ import base64
 from basyx.aas import model
 
 from . import ids
-from .aid_import import _child, _children, _flat, connector_from_aid
+from .aid_import import _child, _children, _flat, _leaves, _semantic_ref, connector_and_refs
 from .bindings import BindingError, json_type
 
 AIMC = "https://admin-shell.io/idta/AssetInterfacesMappingConfiguration/2/0/"
@@ -46,10 +48,18 @@ TRANSFORM_TERMS = {
     "Offset": ("offset", model.datatypes.Double),
     "SourceUnit": ("source_unit", model.datatypes.String),
     "SinkUnit": ("sink_unit", model.datatypes.String),
+    "Min": ("min", model.datatypes.Double),
+    "Max": ("max", model.datatypes.Double),
+    "OutOfRange": ("out_of_range", model.datatypes.String),
+    "Window": ("window", model.datatypes.Double),
+    "Aggregate": ("aggregate", model.datatypes.String),
     "Round": ("round", model.datatypes.Int),
     "Cast": ("cast", model.datatypes.String),
     "Deadband": ("deadband", model.datatypes.Double),
+    "Heartbeat": ("heartbeat", model.datatypes.Double),
 }
+# Next to them, ValueMap: a list of SourceValue -> SinkValue pairs (connector key `value_map`).
+VALUE_MAP = "ValueMap"
 
 MC = AIMC + "MappingConfiguration"
 
@@ -88,6 +98,15 @@ def identity_mappings(datapoints: list[dict]) -> list[dict]:
     } for dp in datapoints]
 
 
+def _mapped_type(values: list) -> str:
+    """Datatype of a value map's results."""
+    if all(isinstance(v, bool) for v in values):
+        return "boolean"
+    if any(isinstance(v, (str, bool)) for v in values):
+        return "string"
+    return "integer" if all(isinstance(v, int) for v in values) else "number"
+
+
 def published_points(connector: dict) -> list[dict]:
     """The values the gateway publishes, as datapoint dicts for the AID MQTT interface.
 
@@ -104,20 +123,40 @@ def published_points(connector: dict) -> list[dict]:
         for s in m.get("sinks") or []:
             tr = s.get("transform") or {}
             source = by_name.get((m.get("sources") or {}).get(s["sink_id"], ""), {})
+            value_map = tr.get("value_map")
             if tr.get("cast"):
                 datatype = tr["cast"]
+            elif value_map:
+                datatype = _mapped_type(list(value_map.values()))
+            elif tr.get("aggregate") == "count":
+                datatype = "integer"
+            elif tr.get("aggregate") == "mean":
+                datatype = "number"
             elif m.get("transformation") or tr.get("scale") is not None or tr.get("offset") is not None \
                     or tr.get("sink_unit"):
                 datatype = "number"
             else:
                 datatype = json_type(source.get("datatype", "")) if source else "number"
-            out.append({
+            point = {
                 "name": s["name"],
                 "datatype": datatype,
                 "unit": s.get("unit") or tr.get("sink_unit") or source.get("unit", ""),
                 "local_topic": s.get("local_topic", ""),
                 "description": s.get("description") or s["name"],
-            })
+            }
+            # Which values a consumer can expect, for the AID schema (min_max, enum).
+            if value_map:
+                point["enum"] = list(dict.fromkeys(value_map.values()))
+            elif tr.get("aggregate") not in ("sum", "count"):
+                point.update({k: tr[k] for k in ("min", "max") if tr.get(k) is not None})
+            if (s.get("payload") or "value-ts") != "value-ts":
+                point["payload"] = s["payload"]
+            # A value passed on as measured keeps its source's meaning.
+            semantic = s.get("semantic_id") or ("" if value_map or m.get("transformation")
+                                                else source.get("semantic_id"))
+            if semantic:
+                point["semantic_id"] = semantic
+            out.append(point)
     return out
 
 
@@ -140,6 +179,20 @@ class InterfaceMappingBuilder:
         items.append(self._prop("SourceId", source_id, MC + "/Source/SourceId"))
         return model.SubmodelElementCollection(id_short=None, value=items, semantic_id=_ext(MC + "/Source"))
 
+    def _value_map(self, value_map: dict):
+        def pair(source, value):
+            vt = (model.datatypes.Boolean if isinstance(value, bool) else model.datatypes.Int
+                  if isinstance(value, int) else model.datatypes.Double if isinstance(value, float)
+                  else model.datatypes.String)
+            return model.SubmodelElementCollection(id_short=None, semantic_id=_ext(PIMC + "ValueTransform/ValueMap/Entry"), value=[
+                self._prop("SourceValue", str(source), PIMC + "ValueTransform/ValueMap/SourceValue"),
+                self._prop("SinkValue", value, PIMC + "ValueTransform/ValueMap/SinkValue", vt)])
+        return model.SubmodelElementList(
+            id_short=VALUE_MAP, type_value_list_element=model.SubmodelElementCollection, order_relevant=False,
+            semantic_id=_ext(PIMC + "ValueTransform/ValueMap"),
+            semantic_id_list_element=_ext(PIMC + "ValueTransform/ValueMap/Entry"),
+            value=[pair(k, v) for k, v in value_map.items()])
+
     def _sink(self, aid_id, sink):
         items = [
             model.ReferenceElement(id_short="Sink", value=_affordance_ref(aid_id, "InterfaceMQTT", sink["name"]),
@@ -155,6 +208,8 @@ class InterfaceMappingBuilder:
                     value = tr[key]
                     value = float(value) if vt is model.datatypes.Double else value
                     terms.append(self._prop(id_short, value, PIMC + "ValueTransform/" + id_short, vt))
+            if tr.get("value_map"):
+                terms.append(self._value_map(tr["value_map"]))
             items.append(model.SubmodelElementCollection(id_short="ValueTransform", value=terms,
                                                          semantic_id=_ext(PIMC + "ValueTransform")))
         return model.SubmodelElementCollection(id_short=None, value=items, semantic_id=_ext(MC + "/Sink"))
@@ -244,14 +299,31 @@ def _blob_text(blob: dict | None) -> str | None:
 
 
 def _transform(sink: dict) -> dict | None:
-    terms = _flat(_child(sink, "ValueTransform"))
+    collection = _child(sink, "ValueTransform")
+    terms = _flat(collection)
     out = {}
     for id_short, (key, vt) in TRANSFORM_TERMS.items():
         v = terms.get(id_short)
         if v in (None, ""):
             continue
         out[key] = float(v) if vt is model.datatypes.Double else (int(v) if vt is model.datatypes.Int else v)
+    pairs = {}
+    for entry in _children(_child(collection, VALUE_MAP)):
+        flat = _flat(entry)
+        if flat.get("SourceValue") is None or flat.get("SinkValue") is None:
+            raise BindingError("a ValueMap entry needs SourceValue and SinkValue")
+        value_type = str((_child(entry, "SinkValue") or {}).get("valueType", "")).lower()
+        value = flat["SinkValue"]
+        pairs[str(flat["SourceValue"])] = float(value) if value_type.endswith(("double", "float", "decimal")) else value
+    if pairs:
+        out["value_map"] = pairs
     return out or None
+
+
+def _affordance_path(keys: list[dict]) -> tuple[str, ...]:
+    """idShort path of a reference below InteractionMetadata/properties."""
+    values = [str(k.get("value")) for k in keys]
+    return tuple(values[4:]) if values[2:4] == ["InteractionMetadata", "properties"] else tuple(values[-1:])
 
 
 def mappings_from_pimc(pimc: dict, aid: dict, device_key: str, *,
@@ -279,8 +351,8 @@ def mappings_from_pimc(pimc: dict, aid: dict, device_key: str, *,
     if len(interfaces) != 1:
         raise BindingError(f"the sources must all come from one AID interface (found {sorted(interfaces) or 'none'})")
     interface = interfaces.pop()
-    connector = connector_from_aid(aid, device_key, interface=interface, local_topic_prefix=local_topic_prefix)
-    by_affordance = {ids.id_short(dp["name"]): dp["name"] for dp in connector["datapoints"]}
+    connector, by_affordance = connector_and_refs(aid, device_key, interface=interface,
+                                                  local_topic_prefix=local_topic_prefix)
 
     mappings, used, polling = [], set(), []
     for i, c in enumerate(configurations):
@@ -295,7 +367,7 @@ def mappings_from_pimc(pimc: dict, aid: dict, device_key: str, *,
                 raise BindingError(f"MappingConfiguration {i}: a source has no SourceId or reference")
             if keys[0].get("value") != aid.get("id"):
                 raise BindingError(f"source {sid} refers to {keys[0].get('value')}, not to the given AID")
-            name = by_affordance.get(keys[-1].get("value"))
+            name = by_affordance.get(_affordance_path(keys))
             if not name:
                 raise BindingError(f"source {sid}: {keys[-1].get('value')} is not a property of {interface}")
             if _flat(s).get("PollingInterval"):
@@ -313,6 +385,12 @@ def mappings_from_pimc(pimc: dict, aid: dict, device_key: str, *,
             sink = {"sink_id": str(sid), "name": name,
                     "local_topic": f"{local_topic_prefix}/{device_key}/{name}",
                     "payload": _flat(s).get("PayloadFormat") or "value-ts"}
+            # What the AID says about the published value: its unit and meaning.
+            schema = next((leaf[2] for leaf in _leaves(target) if leaf[0] in ((), ("value",))), None) if target else None
+            if schema and _flat(schema).get("unit"):
+                sink["unit"] = _flat(schema)["unit"]
+            if schema and _semantic_ref(schema):
+                sink["semantic_id"] = _semantic_ref(schema)
             tr = _transform(s)
             if tr:
                 sink["transform"] = tr
